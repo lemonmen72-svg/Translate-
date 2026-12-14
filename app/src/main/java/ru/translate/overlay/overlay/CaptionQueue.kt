@@ -29,7 +29,9 @@ internal class CaptionQueue {
         val visible = if (sync) (duration / queue.size).coerceAtLeast(750L) else duration
         val remaining = lastShownAt?.let { it + visible - now } ?: 0L
         val deadline = queue.first().endedAtMs + MAX_LAG_MS - now
-        val wait = if (sync) minOf(remaining, deadline) else remaining
+        // Даже если перевод уже запоздал, оставляем время прочесть предыдущую строку.
+        val floor = lastShownAt?.let { it + 750L - now } ?: 0L
+        val wait = if (sync) maxOf(floor, minOf(remaining, deadline)) else remaining
         if (wait > 0) return Step(null, wait, missed)
 
         val next = queue.removeFirst()

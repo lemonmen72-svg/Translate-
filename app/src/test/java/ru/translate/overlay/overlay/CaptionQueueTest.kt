@@ -40,6 +40,15 @@ class CaptionQueueTest {
         assertTrue(time > 3000L)
     }
 
+    @Test fun lateSentencesDoNotFlash() {
+        val queue = CaptionQueue()
+        queue.enqueue(Caption("Первая", "", null, 0L))
+        assertEquals("Первая", queue.poll(5000L, true).caption?.translated)
+        queue.enqueue(Caption("Вторая", "", null, 0L))
+        assertEquals(749L, queue.poll(5001L, true).delayMs)
+        assertEquals("Вторая", queue.poll(5750L, true).caption?.translated)
+    }
+
     @Test fun neverDropOnlyLateCaption() {
         val queue = CaptionQueue()
         queue.enqueue(Caption("Привет", "Hi", null, 0L))

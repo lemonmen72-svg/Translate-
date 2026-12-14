@@ -32,8 +32,6 @@ jobs:
           fi
 
       - name: Скачать AAR sherpa-onnx
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
         run: python3 tools/fetch_sherpa.py
 
       # Лог Gradle со стектрейсами разрастается до тысяч строк, и строки с
@@ -59,6 +57,17 @@ jobs:
       # Проверяем подпись до публикации: битую или неполную подпись видно только
       # на устройстве, где ошибка выглядит как «Приложение не установлено» без
       # объяснения причины.
+      - name: Проверить результаты тестов
+        run: |
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as ET
+          suites = [ET.parse(p).getroot() for p in pathlib.Path("app/build/test-results/testDebugUnitTest").glob("TEST-*.xml")]
+          tests = sum(int(s.get("tests")) for s in suites)
+          skipped = sum(int(s.get("skipped", 0)) for s in suites)
+          print(f"Всего тестов {tests}, пропущено {skipped}")
+          assert tests > skipped
+          PY
+
       - name: Проверить подпись APK
         run: |
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs \
@@ -74,6 +83,7 @@ jobs:
           echo "name=$name" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION_NAME" >> "$GITHUB_OUTPUT"
           echo "code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          sha256sum "out/$name"
           ls -la out
 
       - uses: actions/upload-artifact@v4

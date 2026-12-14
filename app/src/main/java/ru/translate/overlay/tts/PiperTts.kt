@@ -77,7 +77,12 @@ class PiperTts(
             play(audio.samples)
         } catch (e: Exception) {
             // Отменённая фраза не должна оставаться в системном буфере.
-            stop()
+            synchronized(this@PiperTts) {
+                stop()
+                // При сбое аудиосервера следующая фраза создаст новую дорожку.
+                runCatching { track?.release() }
+                track = null
+            }
             throw e
         } finally {
             speaking.set(false)

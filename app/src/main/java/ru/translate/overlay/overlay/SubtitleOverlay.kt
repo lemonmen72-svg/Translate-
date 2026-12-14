@@ -325,6 +325,7 @@ class SubtitleOverlay(
         translationView?.maxWidth = maxTextWidth
         sourceView?.maxWidth = maxTextWidth
         partialView?.maxWidth = maxTextWidth
+        clampPosition()
         sourceView?.visibility = when {
             collapsed -> View.GONE
             settings.showSourceText -> View.VISIBLE

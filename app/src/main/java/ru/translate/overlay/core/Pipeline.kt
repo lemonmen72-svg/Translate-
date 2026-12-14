@@ -27,6 +27,7 @@ import ru.translate.overlay.asr.WhisperAsr
 import ru.translate.overlay.audio.Denoiser
 import ru.translate.overlay.capture.AudioCapture
 import ru.translate.overlay.models.ModelKeys
+import ru.translate.overlay.models.ModelPlan
 import ru.translate.overlay.models.ModelStore
 import ru.translate.overlay.mt.MlKitTranslator
 import ru.translate.overlay.mt.NoOpTranslator
@@ -111,7 +112,15 @@ class Pipeline(
     )
     private val monitor = AudioMonitor()
     private var needsTranslation = false
-    private var voiceRequested = false
+    // Снимок на старте исключает смешение языков и вариантов модели, пока идут загрузки.
+    private val plan = ModelPlan(
+        settings.sourceLang, settings.profile, settings.chunkSize, settings.mtBackend,
+        settings.speakerLabels, settings.tts, settings.voice, settings.denoise, settings.punctuation,
+    )
+    private val voiceRequested = plan.tts
+    private val beams = settings.beams
+    private val speechSpeed = settings.speechSpeed
+    private val queueDepth = settings.speechQueueDepth
 
     private val phraseId = AtomicLong(0)
 
@@ -138,8 +147,8 @@ class Pipeline(
     private val heldFragment = AtomicReference<Held?>(null)
 
     suspend fun run(projection: MediaProjection, scope: CoroutineScope) {
-        val lang = settings.sourceLang
-        val profile = settings.profile
+        val lang = plan.lang
+        val profile = plan.profile
 
         needsTranslation = lang.needsTranslation
         SessionState.setStage(Stage.Loading)
@@ -156,8 +165,8 @@ class Pipeline(
         speaker?.let { voice ->
             speech = SpeechQueue(
                 speaker = voice,
-                baseSpeed = settings.speechSpeed,
-                maxPending = settings.speechQueueDepth,
+                baseSpeed = speechSpeed,
+                maxPending = queueDepth,
             ).also { it.start(scope) }
         }
 
@@ -318,6 +327,7 @@ class Pipeline(
      * сотни миллисекунд, и в сборщике он останавливал захват звука.
      */
     private suspend fun identifySpeaker(utterance: Utterance): String? {
+        if (settings.thermalThrottle && !thermal.optionalStagesAllowed()) return null
         val t = tagger ?: return null
         val samples = utterance.audio ?: return null
         if (samples.isEmpty()) return null
@@ -377,7 +387,7 @@ class Pipeline(
         }
 
         var outLabel = speakerLabel
-        if (settings.mergeFragments) {
+        if (settings.mergeFragments || heldFragment.get() != null) {
             // Обрывок и продолжение от разных людей склеивать нельзя: получится
             // фраза, которой никто не говорил. Поэтому при смене голоса обрывок
             // сначала выводится сам — иначе он вышел бы после новой реплики и
@@ -450,9 +460,7 @@ class Pipeline(
             index++
         }
 
-        SessionState.setStage(
-            if (speaker?.isSpeaking == true) Stage.Speaking else Stage.Listening
-        )
+        SessionState.setStage(Stage.Listening)
     }
 
     /**
@@ -476,7 +484,13 @@ class Pipeline(
         utterance: Utterance,
     ): Merged? {
         val held = heldFragment.getAndSet(null)
-        val combined = if (held == null) text.trim() else "${held.text} ${text.trim()}".trim()
+        val combined = if (held == null) text.trim() else {
+            val left = held.text.trimEnd()
+            val right = text.trim()
+            val join = if (left.lastOrNull()?.let(TextSplitter::isCjk) == true &&
+                right.firstOrNull()?.let(TextSplitter::isCjk) == true) "" else " "
+            left + join + right
+        }
         val startedAtMs = held?.atMs ?: SystemClock.elapsedRealtime()
         val waitedMs = SystemClock.elapsedRealtime() - startedAtMs
 
@@ -485,7 +499,7 @@ class Pipeline(
 
         val last = combined.lastOrNull()
         val finished = last != null && last in SENTENCE_END
-        if (utterance.forced ||
+        if (!settings.mergeFragments || utterance.forced ||
             finished ||
             combined.length >= FRAGMENT_MAX_LEN ||
             waitedMs >= HOLD_MAX_MS
@@ -511,7 +525,7 @@ class Pipeline(
         }
 
         if (profile.asrMode == AsrMode.STREAMING) {
-            val streamModel = lang.streamingModel(settings.chunkSize)
+            val streamModel = lang.streamingModel(plan.chunk)
             val model = streamModel.id
             val entries = store.resolve(
                 listOf(
@@ -558,33 +572,37 @@ class Pipeline(
             )
         }
 
-        if (profile.asrMode == AsrMode.OFFLINE && settings.denoise == DenoiseMode.GTCRN) {
+        if (profile.asrMode == AsrMode.OFFLINE && plan.denoise == DenoiseMode.GTCRN) {
             denoiser = runCatching {
                 val entry = store.resolve(listOf(ModelKeys.GTCRN))
                 store.ensure(entry, progress)
                 Denoiser(store.localPath(entry.first()))
-            }.onFailure { if (it is CancellationException) throw it
-                Log.w(TAG, "Денойз не поднялся", it) }.getOrNull()
+            }.onFailure {
+                if (it is CancellationException) throw it
+                Log.w(TAG, "Денойз не поднялся", it)
+            }.getOrNull()
         }
 
         // Пунктуация нужна только там, где её не даёт сам распознаватель: в
         // потоковом режиме для en и zh знаки уже расставлены моделью.
-        val punctuationNeeded = settings.punctuation &&
+        val punctuationNeeded = plan.punctuation &&
             lang.supportsPunctuationModel &&
             !(profile.asrMode == AsrMode.STREAMING &&
-                lang.streamingModel(settings.chunkSize).hasPunctuation)
+                lang.streamingModel(plan.chunk).hasPunctuation)
         if (punctuationNeeded) {
             punctuator = runCatching {
                 val entry = store.resolve(listOf(ModelKeys.PUNCT_MODEL))
                 store.ensure(entry, progress)
                 Punctuator(store.localPath(entry.first()))
-            }.onFailure { if (it is CancellationException) throw it
-                Log.w(TAG, "Пунктуация не поднялась", it) }.getOrNull()
+            }.onFailure {
+                if (it is CancellationException) throw it
+                Log.w(TAG, "Пунктуация не поднялась", it)
+            }.getOrNull()
         }
 
         // Различение голосов. Модель отдельная и необязательная: не поднялась —
         // субтитры просто идут без меток.
-        if (settings.speakerLabels) {
+        if (plan.speakerLabels) {
             // Буфер нужен только потоковому режиму: в офлайне отрезок речи даёт
             // сам VAD, и накапливать звук отдельно незачем.
             recentAudio = if (profile.asrMode == AsrMode.STREAMING) RecentAudio() else null
@@ -595,8 +613,10 @@ class Pipeline(
                     modelPath = store.localPath(entry.first()),
                     numThreads = 1,
                 )
-            }.onFailure { if (it is CancellationException) throw it
-                Log.w(TAG, "Различение голосов не поднялось", it) }.getOrNull()
+            }.onFailure {
+                if (it is CancellationException) throw it
+                Log.w(TAG, "Различение голосов не поднялось", it)
+            }.getOrNull()
             if (tagger == null) recentAudio = null
         }
 
@@ -605,14 +625,13 @@ class Pipeline(
         SessionState.setTranslatorName(
             when (translator) {
                 is OpusMtTranslator -> "Opus-MT"
-                is MlKitTranslator -> if (settings.mtBackend == MtBackend.OPUS_MT) {
+                is MlKitTranslator -> if (plan.backend == MtBackend.OPUS_MT) {
                     "ML Kit (запасной, Opus-MT недоступен)"
                 } else "ML Kit"
                 else -> "Русские субтитры"
             }
         )
 
-        voiceRequested = settings.tts
         if (voiceRequested) {
             speaker = createSpeaker(store, progress)
             if (speaker == null) Log.w(TAG, "Озвучка недоступна")
@@ -628,9 +647,9 @@ class Pipeline(
         progress: (String, Int) -> Unit,
     ): Translator {
         if (!lang.needsTranslation) return NoOpTranslator
-        if (settings.mtBackend == MtBackend.OPUS_MT) {
+        if (plan.backend == MtBackend.OPUS_MT) {
             val opus = runCatching {
-                OpusMtTranslator.create(lang, store, settings.beams, progress)
+                OpusMtTranslator.create(lang, store, beams, progress)
             }.onFailure {
                 if (it is CancellationException) throw it
                 Log.w(TAG, "Opus-MT не поднялся, откатываюсь на ML Kit", it)
@@ -644,7 +663,7 @@ class Pipeline(
         store: ModelStore,
         progress: (String, Int) -> Unit,
     ): Speaker? {
-        val voice = settings.voice
+        val voice = plan.voice
         val modelId = voice.modelId
         if (modelId != null) {
             val piper = runCatching {

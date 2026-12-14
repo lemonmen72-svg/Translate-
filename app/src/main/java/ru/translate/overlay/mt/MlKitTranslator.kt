@@ -13,12 +13,7 @@ import kotlin.coroutines.resumeWithException
 /**
  * Быстрый бэкенд перевода: ML Kit Translate.
  *
- * Почему он по умолчанию, хотя ТЗ предлагало NLLB и Opus-MT: по замерам из
- * docs/01-research.md §3 NLLB-600M один съедает весь бюджет задержки (около 2 с
- * на фразу). ML Kit укладывается в десятки миллисекунд, работает офлайн после
- * разовой загрузки моделей и покрывает все три нужных направления.
- *
- * Честная цена этого выбора:
+ * Используется в быстром режиме или если модель Opus-MT недоступна.
  *  - модели скачиваются с серверов Google один раз (дальше офлайн);
  *  - для ja→ru и zh→ru ML Kit внутри переводит через английский как посредник —
  *    ровно та слабость, за которую ТЗ критиковало универсальные модели.
@@ -70,7 +65,9 @@ class MlKitTranslator(private val source: SourceLang) : Translator {
                 if (cont.isActive) cont.resumeWithException(error)
             }
             addOnCanceledListener {
-                cont.cancel()
+                if (cont.isActive) {
+                    cont.resumeWithException(IllegalStateException("ML Kit отменил операцию"))
+                }
             }
         }
     }

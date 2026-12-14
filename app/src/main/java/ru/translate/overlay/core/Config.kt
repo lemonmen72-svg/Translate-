@@ -166,18 +166,18 @@ enum class AsrModel(
 enum class MtBackend(val title: String, val subtitle: String) {
     OPUS_MT(
         title = "Точный",
-        subtitle = "Opus-MT, beam search. Правильный род и падежи, ja→ru напрямую",
+        subtitle = "Opus-MT сравнивает варианты перевода. Для японского есть прямая модель",
     ),
     ML_KIT(
         title = "Быстрый",
-        subtitle = "ML Kit, десятки миллисекунд, но заметно грубее",
+        subtitle = "ML Kit. Меньше нагрузка, возможна потеря деталей",
     ),
 }
 
 /**
  * Русский голос озвучки.
  *
- * Системный TTS звучит механически, поэтому по умолчанию теперь голос Piper —
+ * Если включить озвучку, по умолчанию выбран голос Piper —
  * он заметно живее. Системный оставлен как запасной вариант: он ничего не качает
  * и работает там, где модель почему-то не поднялась.
  */
@@ -188,10 +188,10 @@ enum class Voice(
     val modelId: String?,
     val approxMb: Int,
 ) {
-    IRINA("Ирина", "Женский, Piper. Самый живой из доступных", "piper-ru-irina", 30),
+    IRINA("Ирина", "Женский, Piper", "piper-ru-irina", 30),
     DMITRI("Дмитрий", "Мужской, Piper", "piper-ru-dmitri", 30),
     RUSLAN("Руслан", "Мужской, Piper, ниже тембром", "piper-ru-ruslan", 30),
-    SYSTEM("Системный", "Голос Android. Ничего не качает, но звучит механически", null, 0),
+    SYSTEM("Системный", "Голос Android. Нужен установленный русский голос", null, 0),
 }
 
 /**

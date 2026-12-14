@@ -68,6 +68,8 @@ import ru.translate.overlay.core.SourceLang
 import ru.translate.overlay.core.Stage
 import ru.translate.overlay.core.Voice
 import ru.translate.overlay.models.ModelStore
+import ru.translate.overlay.models.ModelPlan
+import ru.translate.overlay.models.ModelDownloads
 import ru.translate.overlay.service.TranslateService
 
 class MainActivity : ComponentActivity() {
@@ -114,6 +116,8 @@ private fun MainScreen(modifier: Modifier = Modifier) {
     var speechSpeed by remember { mutableStateOf(settings.speechSpeed) }
     var speechQueueDepth by remember { mutableStateOf(settings.speechQueueDepth) }
 
+    val plan = ModelPlan(sourceLang, profile, chunkSize, mtBackend, speakerLabels, tts, voice, denoise, punctuation)
+    val download by ModelDownloads.status.collectAsState()
     val stage by SessionState.stage.collectAsState()
     val history by SessionState.history.collectAsState()
     val skipped by SessionState.skipped.collectAsState()
@@ -130,7 +134,7 @@ private fun MainScreen(modifier: Modifier = Modifier) {
     var audioDenied by rememberSaveable { mutableStateOf(false) }
     var askedNotifications by rememberSaveable { mutableStateOf(false) }
 
-    LaunchedEffect(running, stage is Stage.Loading, deleting) {
+    LaunchedEffect(running, stage is Stage.Loading, deleting, download.busy) {
         if (!deleting) diskUsage = withContext(Dispatchers.IO) { store.usedBytes() }
     }
 
@@ -272,7 +276,7 @@ private fun MainScreen(modifier: Modifier = Modifier) {
                 ) { Text("Остановить") }
             } else {
                 Button(
-                    enabled = !requesting && !deleting,
+                    enabled = !requesting && !deleting && !download.busy,
                     onClick = {
                         requesting = true
                         audioDenied = false
@@ -282,6 +286,21 @@ private fun MainScreen(modifier: Modifier = Modifier) {
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text(if (requesting) "Ожидаю разрешения…" else "Запустить сессию") }
 
+                if (download.busy) {
+                    Text(download.label, fontSize = 12.sp)
+                    OutlinedButton(onClick = { ModelDownloads.cancel() }) { Text("Отменить загрузку") }
+                } else {
+                    val extra = if (plan.needsMlKit) " + модель ML Kit" else ""
+                    Text(
+                        "Полный набор около ${plan.approxMb} МБ$extra. Уже загруженные файлы сохраняются.",
+                        fontSize = 12.sp,
+                    )
+                    OutlinedButton(
+                        enabled = !requesting && !deleting,
+                        onClick = { ModelDownloads.start(plan, store) },
+                    ) { Text("Подготовить модели заранее") }
+                    if (download.plan == plan) Text(download.label, fontSize = 12.sp)
+                }
                 if (!hasAudioPermission(context)) {
                     Text(
                         "Android запросит доступ к микрофону. Переводчик слушает только " +
@@ -565,8 +584,9 @@ private fun MainScreen(modifier: Modifier = Modifier) {
                 fontSize = 12.sp,
             )
             OutlinedButton(
-                enabled = !running && !requesting && !deleting,
+                enabled = !running && !requesting && !deleting && !download.busy,
                 onClick = {
+                    ModelDownloads.clearStatus()
                     deleting = true
                     screenScope.launch {
                         try {
@@ -580,7 +600,7 @@ private fun MainScreen(modifier: Modifier = Modifier) {
                         }
                     }
                 },
-            ) { Text("Удалить скачанные модели") }
+            ) { Text("Удалить модели из каталога приложения") }
         }
 
         item {

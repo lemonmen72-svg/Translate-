@@ -176,7 +176,9 @@ class TranslateService : LifecycleService() {
     private fun observeState(): Job = lifecycleScope.launch {
         launch {
             combine(SessionState.stage, SessionState.noSignal) { stage, silent ->
-                if (stage is Stage.Listening && silent) "Нет звука" else stage.label
+                if (silent && stage !is Stage.Loading && stage !is Stage.Stopping &&
+                    stage !is Stage.Idle && stage !is Stage.Error
+                ) "Нет звука" else stage.label
             }.collect { label ->
                 overlay?.setStatus(label)
                 notify(buildNotification(label))
@@ -251,6 +253,11 @@ class TranslateService : LifecycleService() {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelfResult(latestStartId)
         }
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        overlay?.applySettings()
     }
 
     override fun onDestroy() {
