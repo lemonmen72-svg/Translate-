@@ -18,7 +18,7 @@ object TextSplitter {
     private const val ENDINGS = ".!?…。！？"
 
     /** Закрывающие кавычки и скобки, которые могут стоять после точки. */
-    private const val CLOSERS = "\"'»)]”’"
+    private const val CLOSERS = "\"'»)]”’」』】"
 
     /**
      * Слишком длинное предложение без знаков всё равно надо резать: и модель
@@ -28,6 +28,31 @@ object TextSplitter {
 
     /** Не резать на огрызки: короче этого куски склеиваем с соседними. */
     private const val MIN_PIECE = 12
+
+    private const val CJK_END = "。！？"
+
+    fun isCjk(c: Char): Boolean =
+        c in '\u3040'..'\u30ff' || c in '\u3400'..'\u9fff' || c in '\uf900'..'\ufaff'
+
+    /** Устойчивый префикс без пунктуации. Оставляем распознавателю конец фразы. */
+    fun forcedBoundary(rest: String, waitedMs: Long): Int {
+        val text = rest.trimEnd()
+        val cjk = text.any(::isCjk)
+        val max = if (cjk) 30 else 70
+        val min = if (cjk) 10 else 25
+        if (text.length < max && (waitedMs < 2500L || text.length < min)) return 0
+        if (!cjk) return text.lastIndexOf(' ').coerceAtLeast(0)
+        val limit = text.offsetByCodePoints(text.length, -3)
+        val punctuation = text.lastIndexOfAny(charArrayOf('，', '、', '；'), limit - 1)
+        if (punctuation >= min / 2) return punctuation + 1
+        // Не режем латиницу, суррогатную пару и группу с комбинируемым знаком.
+        for (i in limit downTo min / 2) {
+            if (isCjk(text[i - 1]) && isCjk(text[i]) &&
+                Character.getType(text[i]) != Character.NON_SPACING_MARK.toInt()
+            ) return i
+        }
+        return text.lastIndexOf(' ', limit).coerceAtLeast(0)
+    }
 
     /**
      * Возвращает позицию сразу за последним завершённым предложением или 0,
@@ -47,10 +72,9 @@ object TextSplitter {
                 ) {
                     end++
                 }
-                // Граница настоящая, только если дальше пробел или конец строки:
-                // иначе это сокращение или число вида 3.14.
-                if (end >= text.length || text[end].isWhitespace()) {
-                    if (end >= MIN_PIECE) boundary = end
+                // После восточноазиатских знаков пробела обычно нет.
+                if (text[i] in CJK_END || end >= text.length || text[end].isWhitespace()) {
+                    if (text[i] in CJK_END || end >= MIN_PIECE) boundary = end
                 }
                 i = end
             } else {
@@ -80,7 +104,7 @@ object TextSplitter {
                 ) {
                     end++
                 }
-                if (end >= trimmed.length || trimmed[end].isWhitespace()) {
+                if (trimmed[i] in CJK_END || end >= trimmed.length || trimmed[end].isWhitespace()) {
                     rough.add(trimmed.substring(start, end).trim())
                     start = end
                 }
@@ -108,7 +132,7 @@ object TextSplitter {
 
     private fun splitLong(piece: String): List<String> {
         // Сначала пробуем запятые и тире — естественные границы клауз.
-        val byComma = splitKeepingDelimiters(piece, ",;:—–")
+        val byComma = splitKeepingDelimiters(piece, ",;:—–，、；")
         val out = ArrayList<String>()
         val buffer = StringBuilder()
         for (part in byComma) {
@@ -133,7 +157,21 @@ object TextSplitter {
                 final.addAll(splitByWords(part))
             }
         }
-        return final.filter { it.isNotBlank() }
+        return final.filter { it.isNotBlank() }.flatMap { part ->
+            if (part.length <= HARD_LIMIT) listOf(part) else buildList {
+                val boundaries = java.text.BreakIterator.getCharacterInstance(java.util.Locale.ROOT)
+                boundaries.setText(part)
+                var start = 0
+                while (start < part.length) {
+                    val end = if (part.length - start <= HARD_LIMIT) part.length else {
+                        val safe = boundaries.preceding(start + HARD_LIMIT + 1)
+                        if (safe > start) safe else boundaries.following(start)
+                    }
+                    add(part.substring(start, end))
+                    start = end
+                }
+            }
+        }
     }
 
     private fun splitKeepingDelimiters(text: String, delimiters: String): List<String> {
@@ -176,8 +214,8 @@ object TextSplitter {
         for (piece in pieces) {
             val last = out.lastOrNull()
             if (last != null &&
-                piece.length < MIN_PIECE &&
-                last.length + piece.length <= HARD_LIMIT
+                piece.length < MIN_PIECE && piece.none(::isCjk) &&
+                last.length + 1 + piece.length <= HARD_LIMIT
             ) {
                 out[out.size - 1] = "$last $piece"
             } else {

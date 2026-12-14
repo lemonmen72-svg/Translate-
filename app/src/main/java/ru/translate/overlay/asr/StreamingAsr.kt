@@ -20,7 +20,7 @@ import ru.translate.overlay.mt.TextSplitter
  * пауз почти нет, сегмент разрастался до предела, и первый перевод появлялся
  * через десяток секунд.
  *
- * Здесь модель обрабатывает поток чанками по 160 мс и после каждого отдаёт
+ * Здесь модель обрабатывает поток по частям и после каждого отдаёт
  * текущую гипотезу. Как только гипотеза дорастает до законченного предложения
  * или срабатывает детектор конца фразы, предложение уходит в перевод. Ждать
  * тишины больше не нужно.
@@ -99,7 +99,7 @@ class StreamingAsr(
     private var consumedChars = 0
 
     /** Когда последний раз что-то ушло в перевод. Нужен для нарезки по времени. */
-    private var lastEmitAtMs = System.currentTimeMillis()
+    private var lastEmitAtMs = android.os.SystemClock.elapsedRealtime()
 
     /**
      * Скармливает кадр и возвращает, что делать дальше.
@@ -122,7 +122,7 @@ class StreamingAsr(
             recognizer.reset(stream)
             val tail = text.substring(consumedChars).trim()
             consumedChars = 0
-            lastEmitAtMs = System.currentTimeMillis()
+            lastEmitAtMs = android.os.SystemClock.elapsedRealtime()
             return if (tail.isEmpty()) Update.Nothing else Update.Final(tail)
         }
 
@@ -136,7 +136,7 @@ class StreamingAsr(
             val ready = rest.substring(0, cut).trim()
             consumedChars += cut
             if (ready.isNotEmpty()) {
-                lastEmitAtMs = System.currentTimeMillis()
+                lastEmitAtMs = android.os.SystemClock.elapsedRealtime()
                 return Update.Final(ready)
             }
         }
@@ -152,36 +152,19 @@ class StreamingAsr(
         // Теперь кусок уходит и без знаков: когда накопилось много текста или
         // прошло много времени. Режем по последнему пробелу, чтобы не разрывать
         // слово, и оставляем текущее недоговорённое слово следующему разу.
-        val forcedCut = forcedBoundary(rest)
+        val forcedCut = TextSplitter.forcedBoundary(
+            rest, android.os.SystemClock.elapsedRealtime() - lastEmitAtMs,
+        )
         if (forcedCut > 0) {
             val ready = rest.substring(0, forcedCut).trim()
             consumedChars += forcedCut
             if (ready.isNotEmpty()) {
-                lastEmitAtMs = System.currentTimeMillis()
+                lastEmitAtMs = android.os.SystemClock.elapsedRealtime()
                 return Update.Final(ready, forced = true)
             }
         }
 
         return Update.Partial(rest.trim())
-    }
-
-    /**
-     * Где резать кусок, если знаков препинания нет. 0 — резать рано.
-     *
-     * Два условия, и оба нужны. По длине — чтобы на быстрой речи текст шёл
-     * потоком. По времени — чтобы на медленной речи не приходилось ждать, пока
-     * наберётся длина.
-     */
-    private fun forcedBoundary(rest: String): Int {
-        val longEnough = rest.length >= FORCE_CHARS
-        val waitedLong = System.currentTimeMillis() - lastEmitAtMs >= FORCE_MS &&
-            rest.length >= FORCE_MIN_CHARS
-        if (!longEnough && !waitedLong) return 0
-
-        // Последнее слово ещё договаривается и может быть уточнено задним числом,
-        // поэтому отдаём всё до последнего пробела, а его оставляем.
-        val lastSpace = rest.trimEnd().lastIndexOf(' ')
-        return if (lastSpace > 0) lastSpace else 0
     }
 
     /** Досасывает хвост при остановке сессии. */
@@ -197,7 +180,7 @@ class StreamingAsr(
             text
         }
         consumedChars = 0
-        lastEmitAtMs = System.currentTimeMillis()
+        lastEmitAtMs = android.os.SystemClock.elapsedRealtime()
         return tail.trim()
     }
 
@@ -206,14 +189,4 @@ class StreamingAsr(
         runCatching { recognizer.release() }
     }
 
-    private companion object {
-        /** Столько накопленного текста уже стоит показать, не дожидаясь точки. */
-        const val FORCE_CHARS = 70
-
-        /** Столько ждём, прежде чем показать даже короткий кусок. */
-        const val FORCE_MS = 2500L
-
-        /** Короче этого не режем даже по таймауту: получится огрызок. */
-        const val FORCE_MIN_CHARS = 25
-    }
 }

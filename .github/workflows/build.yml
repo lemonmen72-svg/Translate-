@@ -25,7 +25,11 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - uses: android-actions/setup-android@v3
+      - name: Проверить Android SDK
+        run: |
+          if [ ! -f "$ANDROID_HOME/platforms/android-35/android.jar" ] || [ ! -x "$ANDROID_HOME/build-tools/35.0.0/apksigner" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+          fi
 
       - name: Скачать AAR sherpa-onnx
         env:
@@ -57,8 +61,7 @@ jobs:
       # объяснения причины.
       - name: Проверить подпись APK
         run: |
-          sudo apt-get install -y -qq apksigner
-          apksigner verify --verbose --print-certs \
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs \
             app/build/outputs/apk/debug/app-debug.apk
 
       - name: Переименовать APK с версией

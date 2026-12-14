@@ -1,5 +1,6 @@
 package ru.translate.overlay.asr
 
+import ru.translate.overlay.mt.TextSplitter
 import java.io.ByteArrayOutputStream
 import java.util.zip.GZIPOutputStream
 
@@ -38,10 +39,12 @@ object HallucinationFilter {
         if (trimmed.isEmpty()) return Verdict.Reject("пусто")
 
         // Односимвольный результат — обычно артефакт, а не реплика.
-        if (trimmed.length < 2) return Verdict.Reject("слишком коротко")
+        if (trimmed.length < 2 && !TextSplitter.isCjk(trimmed.first())) {
+            return Verdict.Reject("слишком коротко")
+        }
 
         val normalized = trimmed.lowercase().trim(*TRIM_CHARS)
-        if (KNOWN_HALLUCINATIONS.any { normalized == it || normalized.startsWith(it) }) {
+        if (normalized in KNOWN_HALLUCINATIONS) {
             return Verdict.Reject("типовая галлюцинация")
         }
 
@@ -95,7 +98,7 @@ object HallucinationFilter {
     }
 
     private val WORD_SPLIT = Regex("[\\s.,!?;:—\\-()\\[\\]\"'‘’“”]+")
-    private val TRIM_CHARS = charArrayOf(' ', '.', ',', '!', '?', ';', ':', '\n')
+    private val TRIM_CHARS = charArrayOf(' ', '.', ',', '!', '?', ';', ':', '\n', '。', '！', '？')
 
     private const val MAX_COMPRESSION_RATIO = 2.4
     private const val MIN_LEN_FOR_GZIP = 60
