@@ -9,6 +9,12 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 
 class UserFacingErrorTest {
+    @Test fun externalSourceErrorPreservesActionInsteadOfProviderDetails() {
+        val hint = "Выберите папку с моделями повторно или отключите её."
+        val external = ExternalModelException(hint, IOException("content://private/file"))
+        assertEquals(hint, IllegalStateException(external).userMessage("Сбой"))
+    }
+
     @Test fun githubDnsFailureIncludesOnlyHostname() {
         for (host in listOf("github.com", "api.github.com")) {
             val cause = UnknownHostException("Unable to resolve host \"$host\": No address")

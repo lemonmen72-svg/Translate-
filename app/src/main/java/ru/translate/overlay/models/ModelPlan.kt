@@ -80,16 +80,19 @@ internal data class ModelPlan(
             return mb
         }
 
-    suspend fun download(store: ModelStore, onProgress: (String, Int) -> Unit) {
-        onProgress("Проверка моделей", 0)
+    suspend fun requiredFiles(store: ModelStore): List<ModelStore.Entry> {
         val base = store.resolve(baseKeys)
         val translation = if (opusCandidates.isEmpty()) {
             emptyList()
         } else {
             store.resolveFirstAvailable(opusCandidates).second
         }
-        // Общий прогресс по байтам всех недостающих файлов из релиза.
-        store.ensure(base + translation) { label, percent ->
+        return base + translation
+    }
+
+    suspend fun download(store: ModelStore, onProgress: (String, Int) -> Unit) {
+        onProgress("Проверка моделей", 0)
+        store.ensure(requiredFiles(store)) { label, percent ->
             if (percent < 100) onProgress(label, percent)
         }
         if (needsMlKit) {
@@ -101,6 +104,6 @@ internal data class ModelPlan(
                 translator.release()
             }
         }
-        onProgress("Модели загружены", 100)
+        onProgress("Модели готовы", 100)
     }
 }

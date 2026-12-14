@@ -67,6 +67,7 @@ import ru.translate.overlay.core.Settings
 import ru.translate.overlay.core.SourceLang
 import ru.translate.overlay.core.Stage
 import ru.translate.overlay.core.Voice
+import ru.translate.overlay.models.ExternalModels
 import ru.translate.overlay.models.ModelStore
 import ru.translate.overlay.models.ModelPlan
 import ru.translate.overlay.models.ModelDownloads
@@ -91,10 +92,12 @@ class MainActivity : ComponentActivity() {
 private fun MainScreen(modifier: Modifier = Modifier) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val settings = remember { Settings(context) }
-    val store = remember { ModelStore(context.applicationContext) }
-    val offline = remember(context) {
-        runCatching { (context.assets.list("offline")?.size ?: 0) > 1 }.getOrDefault(false)
-    }
+    var source by remember { mutableStateOf(ExternalModels.source(context)) }
+    var zip by remember { mutableStateOf(ExternalModels.isZip(context)) }
+    var picking by rememberSaveable { mutableStateOf(false) }
+    var sourceError by rememberSaveable { mutableStateOf<String?>(null) }
+    // При повторном выборе того же URI файлы набора могли измениться.
+    var store by remember { mutableStateOf(ModelStore(context.applicationContext)) }
     val screenScope = rememberCoroutineScope()
     var deleting by remember { mutableStateOf(false) }
     var diskUsage by remember { mutableStateOf<Long?>(null) }
@@ -137,6 +140,48 @@ private fun MainScreen(modifier: Modifier = Modifier) {
     var requesting by rememberSaveable { mutableStateOf(false) }
     var audioDenied by rememberSaveable { mutableStateOf(false) }
     var askedNotifications by rememberSaveable { mutableStateOf(false) }
+
+    val locked = running || requesting || deleting || download.busy
+
+    fun selectSource(uri: Uri?, isZip: Boolean) {
+        picking = false
+        if (locked) return
+        try {
+            ExternalModels.select(context, uri, isZip)
+            source = ExternalModels.source(context)
+            zip = ExternalModels.isZip(context)
+            store = ModelStore(context.applicationContext)
+            sourceError = null
+            if (SessionState.stage.value is Stage.Error) SessionState.setStage(Stage.Idle)
+        } catch (e: Exception) {
+            sourceError = e.userMessage("Не удалось сохранить доступ. Выберите папку или ZIP ещё раз.")
+        }
+    }
+
+    // Регистрируем обработчики вне прокручиваемого списка, чтобы поворот экрана
+    // и прокрутка не теряли результат системного окна выбора.
+    val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri == null) picking = false else selectSource(uri, false)
+    }
+    val zipPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) picking = false else selectSource(uri, true)
+    }
+
+    fun pickSource(asZip: Boolean) {
+        if (locked || picking) return
+        picking = true
+        sourceError = null
+        try {
+            if (asZip) {
+                zipPicker.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
+            } else {
+                folderPicker.launch(null)
+            }
+        } catch (e: Exception) {
+            picking = false
+            sourceError = "Не удалось открыть системное окно выбора файлов."
+        }
+    }
 
     LaunchedEffect(running, stage is Stage.Loading, deleting, download.busy) {
         if (!deleting) diskUsage = withContext(Dispatchers.IO) { store.usedBytes() }
@@ -241,11 +286,6 @@ private fun MainScreen(modifier: Modifier = Modifier) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Text(
-                if (offline) "Офлайн-набор в APK" else "Компактная версия · модели загружаются отдельно",
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-            )
-            Text(
                 stage.label,
                 color = if (stage is Stage.Error) MaterialTheme.colorScheme.error
                     else MaterialTheme.colorScheme.primary,
@@ -285,8 +325,9 @@ private fun MainScreen(modifier: Modifier = Modifier) {
                 ) { Text("Остановить") }
             } else {
                 Button(
-                    enabled = !requesting && !deleting && !download.busy,
+                    enabled = !locked && !picking,
                     onClick = {
+                        sourceError = null
                         ModelDownloads.clearStatus()
                         requesting = true
                         audioDenied = false
@@ -304,21 +345,21 @@ private fun MainScreen(modifier: Modifier = Modifier) {
                     )
                 }
 
+                ModelSourcePicker(
+                    source = source,
+                    zip = zip,
+                    enabled = !locked && !picking,
+                    error = sourceError,
+                    approxMb = plan.approxMb,
+                    onFolder = { pickSource(false) },
+                    onZip = { pickSource(true) },
+                    onDisconnect = { selectSource(null, false) },
+                )
                 if (download.busy) {
                     Text(download.label, fontSize = 12.sp)
                     OutlinedButton(onClick = { ModelDownloads.cancel() }) { Text("Отменить подготовку") }
                 } else {
                     val failed = download.plan == plan && download.failed
-                    Text(
-                        if (offline) {
-                            "При первом запуске нужные модели копируются из APK. " +
-                                "Для выбранных настроек потребуется около ${plan.approxMb} МБ свободного места."
-                        } else {
-                            "При первом запуске потребуется интернет. Для выбранных настроек " +
-                                "нужно около ${plan.approxMb} МБ. Готовые файлы используются повторно."
-                        },
-                        fontSize = 12.sp,
-                    )
                     if (plan.needsMlKit) {
                         Text(
                             "ML Kit отдельно скачивает языковой пакет Google. Для работы без " +
@@ -334,21 +375,21 @@ private fun MainScreen(modifier: Modifier = Modifier) {
                             fontSize = 12.sp,
                         )
                     }
-                    if (failed || stage is Stage.Error) {
+                    if (failed) {
                         Text(
-                            if (offline) {
-                                "Без интернета доступны модели из APK и уже подготовленные файлы. " +
-                                    "Для остальных нужен доступ к сети."
+                            if (source != null) {
+                                "Если набор неполный или недоступен, выберите другой либо " +
+                                    "нажмите «Отключить» для загрузки с GitHub."
                             } else {
-                                "Без интернета выберите ранее подготовленные модели или установите " +
-                                    "версию с офлайн-набором."
+                                "Без сети выберите папку или ZIP с моделями для текущих настроек."
                             },
                             fontSize = 12.sp,
                         )
                     }
                     OutlinedButton(
-                        enabled = !requesting && !deleting,
+                        enabled = !locked && !picking,
                         onClick = {
+                            sourceError = null
                             if (SessionState.stage.value is Stage.Error) SessionState.setStage(Stage.Idle)
                             ModelDownloads.start(plan, store)
                         },
@@ -637,7 +678,7 @@ private fun MainScreen(modifier: Modifier = Modifier) {
                 fontSize = 12.sp,
             )
             OutlinedButton(
-                enabled = !running && !requesting && !deleting && !download.busy,
+                enabled = !locked && !picking,
                 onClick = {
                     ModelDownloads.clearStatus()
                     deleting = true

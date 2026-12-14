@@ -28,6 +28,8 @@ import ru.translate.overlay.audio.Denoiser
 import ru.translate.overlay.capture.AudioCapture
 import ru.translate.overlay.models.ModelKeys
 import ru.translate.overlay.models.ModelPlan
+import ru.translate.overlay.models.ExternalModels
+import ru.translate.overlay.models.ExternalModelException
 import ru.translate.overlay.models.ModelStore
 import ru.translate.overlay.mt.MlKitTranslator
 import ru.translate.overlay.mt.NoOpTranslator
@@ -524,6 +526,16 @@ class Pipeline(
             LoadProgress.update(what, percent)
         }
 
+        // Один проход по внешнему ZIP на все компоненты вместо повторного
+        // чтения с начала архива для распознавания, перевода и каждого голоса.
+        if (ExternalModels.source(context) != null) {
+            val files = plan.requiredFiles(store)
+            if (files.any { !store.isDownloaded(it) }) {
+                progress("Подготовка выбранного набора", 0)
+                store.ensure(files, progress)
+            }
+        }
+
         if (profile.asrMode == AsrMode.STREAMING) {
             val streamModel = lang.streamingModel(plan.chunk)
             val model = streamModel.id
@@ -654,7 +666,9 @@ class Pipeline(
                 if (it is CancellationException) throw it
                 // При сбое сети замена движка скрывала источник ошибки и запускала
                 // ещё одну загрузку, требующую интернета.
-                if (it is java.io.IOException) throw it
+                if (it is java.io.IOException || it is ExternalModelException ||
+                    ExternalModels.source(context) != null
+                ) throw it
                 Log.w(TAG, "Opus-MT не поднялся, откатываюсь на ML Kit", it)
             }.getOrNull()
             if (opus != null) return opus

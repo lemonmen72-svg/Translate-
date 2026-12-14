@@ -1,6 +1,7 @@
 package ru.translate.overlay.models
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -17,11 +18,12 @@ import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.zip.ZipInputStream
 
-/** Проверенные модели в каталоге приложения. Источники — APK и релиз GitHub. */
+/** Проверенные модели в каталоге приложения. Источники — выбранная папка или ZIP, APK и релиз GitHub. */
 class ModelStore internal constructor(
     private val root: File,
     private val openAsset: (String) -> InputStream? = { null },
     private val remote: (suspend (String, File, (Long) -> Unit) -> Unit)? = null,
+    private val external: suspend () -> ExternalSource? = { null },
 ) {
     constructor(context: Context) : this(
         File(context.filesDir, "models"),
@@ -32,6 +34,7 @@ class ModelStore internal constructor(
                 null
             }
         },
+        external = { ExternalModels.open(context) },
     )
 
     init {
@@ -72,9 +75,10 @@ class ModelStore internal constructor(
 
     private suspend fun refreshManifest(): Map<String, Entry> {
         var entries = emptyMap<String, Entry>()
-        install(manifestFile, fromApk = false, validate = { part ->
+        replaceChecked(manifestFile) { part ->
+            (remote ?: ::fetchRemote)(manifestFile.name, part) {}
             entries = parseManifest(part.readText())
-        })
+        }
         return entries
     }
 
@@ -106,9 +110,22 @@ class ModelStore internal constructor(
         candidates: List<List<String>>,
     ): Pair<Int, List<Entry>> = withContext(Dispatchers.IO) {
         require(candidates.isNotEmpty())
-        val included = bundled(candidates.flatten().toSet())
-        // Метаданные встроенного файла берём именно из этого APK даже после обновления.
-        val local = offlineManifest + cachedManifest() + included
+        val keys = candidates.flatten().toSet()
+        // Набор из внешней папки всегда сверяем с манифестом, поставленным в APK.
+        // Внешний файл manifest.json не может изменить ожидаемое содержимое.
+        if (externalCall { external() } != null) {
+            return@withContext choose(candidates, offlineManifest)
+                ?: throw ExternalModelException("Для этого набора нет описания моделей в APK. Обновите приложение.")
+        }
+        val included = bundled(keys)
+        val cached = cachedManifest()
+        // После отключения папки импортированные модели остаются доступны. На
+        // устройстве мог сохраниться манифест другой версии из сетевой загрузки.
+        val installed = offlineManifest.filter { (key, entry) ->
+            key in keys && key in cached && cached[key] != entry && isDownloaded(entry) &&
+                sha256(File(root, entry.file)).equals(entry.sha256, true)
+        }
+        val local = offlineManifest + cached + included + installed
         choose(candidates, local, included.keys)?.let { return@withContext it }
         val updated = refreshManifest() + included
         choose(candidates, updated, included.keys)
@@ -135,6 +152,18 @@ class ModelStore internal constructor(
         entries: List<Entry>,
         onProgress: (String, Int) -> Unit = { _, _ -> },
     ) = withContext(Dispatchers.IO) {
+        val source = externalCall { external() }
+        if (source != null) {
+            val trusted = entries.map { requested ->
+                val expected = offlineManifest[requested.key]
+                if (expected == null || expected.file != requested.file) {
+                    throw ExternalModelException("Модель ${requested.file} не описана в этом APK.")
+                }
+                expected
+            }
+            externalCall { ensureEntries(trusted, onProgress, source) }
+            return@withContext
+        }
         try {
             ensureEntries(entries, onProgress)
         } catch (error: InvalidModel) {
@@ -154,8 +183,9 @@ class ModelStore internal constructor(
     private suspend fun ensureEntries(
         entries: List<Entry>,
         onProgress: (String, Int) -> Unit,
+        source: ExternalSource? = null,
     ) {
-        val missing = entries.filterNot { entry ->
+        val missing = entries.distinctBy { it.key }.filterNot { entry ->
             isDownloaded(entry) && sha256(File(root, entry.file)).equals(entry.sha256, true)
         }
         if (missing.isEmpty()) return
@@ -165,29 +195,82 @@ class ModelStore internal constructor(
             val mb = (totalBytes + 999_999) / 1_000_000
             error("Недостаточно места для моделей. Нужно $mb МБ, свободно ${available / 1_000_000} МБ.")
         }
-        val included = bundled(missing.map { it.key })
+        val included = if (source == null) bundled(missing.map { it.key }) else emptyMap()
         var done = 0L
-        for (entry in missing) {
-            val target = File(root, entry.file)
+
+        suspend fun install(entry: Entry, input: InputStream?) {
             currentCoroutineContext().ensureActive()
             val fromApk = included[entry.key] == entry
-            val action = if (fromApk) "Из APK" else "Загрузка"
+            val action = when {
+                input != null -> "Импорт"
+                fromApk -> "Из APK"
+                else -> "Загрузка"
+            }
             val label = "$action · ${entry.file} (${entry.size / 1_000_000} МБ)"
             var lastPercent = (done * 100 / totalBytes).toInt()
             onProgress(label, lastPercent)
-            install(target, fromApk, validate = { part ->
-                if (part.length() != entry.size || !sha256(part).equals(entry.sha256, true)) {
-                    if (fromApk) error("Файл ${entry.file} в APK повреждён. Переустановите приложение.")
-                    throw InvalidModel(entry.file)
-                }
-            }) { bytes ->
+            val progress: (Long) -> Unit = { bytes ->
                 val percent = ((done + bytes) * 100 / totalBytes).toInt().coerceIn(0, 99)
                 if (lastPercent != percent) onProgress(label, percent)
                 lastPercent = percent
             }
+            replaceChecked(File(root, entry.file)) { part ->
+                when {
+                    // Поток принадлежит источнику. Для ZIP он общий на несколько файлов.
+                    input != null -> copyToFile(input, part, entry, progress)
+                    fromApk -> {
+                        val asset = openAsset("offline/${entry.file}")
+                            ?: error("Файл ${entry.file} отсутствует в APK")
+                        asset.use { copyToFile(it, part, onBytes = progress) }
+                    }
+                    else -> (remote ?: ::fetchRemote)(entry.file, part, progress)
+                }
+                currentCoroutineContext().ensureActive()
+                if (part.length() != entry.size || !sha256(part).equals(entry.sha256, true)) {
+                    if (input != null) throw ExternalModelException(
+                        "Файл ${entry.file} повреждён или относится к другой версии моделей."
+                    )
+                    if (fromApk) error("Файл ${entry.file} в APK повреждён. Переустановите приложение.")
+                    throw InvalidModel(entry.file)
+                }
+            }
             done += entry.size
         }
+
+        if (source == null) {
+            for (entry in missing) install(entry, null)
+        } else {
+            // Читаем архив одним проходом. Порядок файлов задаёт сам источник.
+            val pending = missing.associateBy { it.key }.toMutableMap()
+            source.readFiles(missing) { entry, input ->
+                if (pending[entry.key] != entry) {
+                    throw ExternalModelException("Неожиданный или повторный файл ${entry.file}.")
+                }
+                install(entry, input)
+                pending.remove(entry.key)
+            }
+            if (pending.isNotEmpty()) {
+                val name = pending.values.first().file
+                throw ExternalModelException("В выбранном наборе нет файла $name. Выберите полную папку или ZIP.")
+            }
+        }
         onProgress("Готово", 100)
+    }
+
+    private suspend fun <T> externalCall(block: suspend () -> T): T = try {
+        block()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: ExternalModelException) {
+        throw e
+    } catch (e: Exception) {
+        currentCoroutineContext().ensureActive()
+        val hint = e.message?.takeIf {
+            it.startsWith("Недостаточно места") || it.startsWith("Не хватает места")
+        } ?: if (e is IOException || e is SecurityException) {
+            "Нет доступа к файлам моделей. Выберите папку или ZIP заново."
+        } else "Не удалось импортировать модели. Проверьте источник и свободное место."
+        throw ExternalModelException(hint, e)
     }
 
     private class InvalidModel(name: String) :
@@ -283,24 +366,14 @@ class ModelStore internal constructor(
     }
 
     /** Только после проверки исходного файла заменяем рабочую копию. */
-    private suspend fun install(
+    private suspend fun replaceChecked(
         target: File,
-        fromApk: Boolean,
-        validate: suspend (File) -> Unit,
-        onBytes: (Long) -> Unit = {},
+        writeAndValidate: suspend (File) -> Unit,
     ) = withStorageHint {
         currentCoroutineContext().ensureActive()
         val part = File.createTempFile("download-", ".part", root)
         try {
-            if (fromApk) {
-                val input = openAsset("offline/${target.name}")
-                    ?: error("Файл ${target.name} отсутствует в APK")
-                input.use { copyToFile(it, part, onBytes) }
-            } else {
-                (remote ?: ::fetchRemote)(target.name, part, onBytes)
-            }
-            currentCoroutineContext().ensureActive()
-            validate(part)
+            writeAndValidate(part)
             currentCoroutineContext().ensureActive()
             Files.move(
                 part.toPath(), target.toPath(),
@@ -314,6 +387,7 @@ class ModelStore internal constructor(
     private suspend fun copyToFile(
         input: InputStream,
         target: File,
+        expected: Entry? = null,
         onBytes: (Long) -> Unit,
     ) {
         target.outputStream().use { output ->
@@ -321,8 +395,16 @@ class ModelStore internal constructor(
             var written = 0L
             while (true) {
                 currentCoroutineContext().ensureActive()
-                val read = input.read(buffer)
+                val remaining = expected?.let { it.size - written }
+                // Читаем не больше одного лишнего байта. На диск он не попадёт.
+                val limit = if (remaining != null && remaining < buffer.size) {
+                    remaining.toInt() + 1
+                } else buffer.size
+                val read = input.read(buffer, 0, limit)
                 if (read < 0) break
+                if (expected != null && written + read > expected.size) {
+                    throw ExternalModelException("Размер файла ${expected.file} больше ожидаемого.")
+                }
                 output.write(buffer, 0, read)
                 written += read
                 onBytes(written)
@@ -368,7 +450,7 @@ class ModelStore internal constructor(
                     continue
                 }
                 if (code != HttpURLConnection.HTTP_OK) throw IOException("HTTP $code при загрузке модели")
-                conn.inputStream.use { input -> copyToFile(input, part, onBytes) }
+                conn.inputStream.use { input -> copyToFile(input, part, onBytes = onBytes) }
                 break
             } finally {
                 conn.disconnect()

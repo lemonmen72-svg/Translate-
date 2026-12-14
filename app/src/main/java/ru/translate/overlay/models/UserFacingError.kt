@@ -22,6 +22,8 @@ internal fun Throwable.userMessage(fallback: String): String {
         error.suppressed.take(4).forEach { if (it !in causes) causes.add(it) }
     }
     val details = causes.joinToString(" ") { it.message.orEmpty().take(512) }
+    // У внешнего набора свои подсказки, включая случай отозванного доступа.
+    causes.filterIsInstance<ExternalModelException>().firstOrNull()?.message?.let { return it }
     val http = httpStatus.find(details)?.groupValues?.get(1)
     val dnsErrors = causes.filter {
         it is UnknownHostException || it.message.orEmpty().contains("unable to resolve host", true) ||
