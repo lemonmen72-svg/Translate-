@@ -7,6 +7,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.io.FileNotFoundException
+import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.file.Files
@@ -14,27 +17,40 @@ import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.zip.ZipInputStream
 
-/**
- * Хранилище моделей.
- *
- * Модели не кладутся в APK: только один Whisper small — почти 500 МБ, а нужны
- * ещё VAD, MT и, возможно, денойз. Скачиваются при первом использовании в
- * приватный каталог приложения.
- *
- * Источник — релиз моделей этого же репозитория. Файлы там уже распакованные:
- * sherpa-onnx раздаёт модели архивами tar.bz2, а в Android нет ни tar, ни
- * bzip2 из коробки — распаковка вынесена в CI, чтобы не тащить на устройство
- * ещё одну библиотеку.
- */
-class ModelStore internal constructor(private val root: File) {
-
-    constructor(context: Context) : this(File(context.filesDir, "models"))
+/** Проверенные модели в каталоге приложения. Источники — APK и релиз GitHub. */
+class ModelStore internal constructor(
+    private val root: File,
+    private val openAsset: (String) -> InputStream? = { null },
+    private val remote: (suspend (String, File, (Long) -> Unit) -> Unit)? = null,
+) {
+    constructor(context: Context) : this(
+        File(context.filesDir, "models"),
+        openAsset = { path ->
+            try {
+                context.assets.open(path)
+            } catch (_: FileNotFoundException) {
+                null
+            }
+        },
+    )
 
     init {
         root.mkdirs()
     }
 
     private val manifestFile = File(root, "manifest.json")
+
+    private val offlineManifest: Map<String, Entry> by lazy {
+        openAsset("offline/manifest.json")?.bufferedReader()?.use { reader ->
+            parseManifest(reader.readText())
+        }.orEmpty()
+    }
+
+    /** Проверяем только запрошенные файлы. В небольшом APK манифест может быть полным. */
+    private fun bundled(keys: Collection<String>): Map<String, Entry> =
+        offlineManifest.filter { (key, entry) ->
+            key in keys && openAsset("offline/${entry.file}")?.use { true } == true
+        }
 
     /** Описание одного файла модели из манифеста. */
     data class Entry(val key: String, val file: String, val size: Long, val sha256: String)
@@ -56,7 +72,7 @@ class ModelStore internal constructor(private val root: File) {
 
     private suspend fun refreshManifest(): Map<String, Entry> {
         var entries = emptyMap<String, Entry>()
-        download(MANIFEST_URL, manifestFile, validate = { part ->
+        install(manifestFile, fromApk = false, validate = { part ->
             entries = parseManifest(part.readText())
         })
         return entries
@@ -90,20 +106,25 @@ class ModelStore internal constructor(private val root: File) {
         candidates: List<List<String>>,
     ): Pair<Int, List<Entry>> = withContext(Dispatchers.IO) {
         require(candidates.isNotEmpty())
-        choose(candidates, cachedManifest())?.let { return@withContext it }
-        val updated = refreshManifest()
-        choose(candidates, updated) ?: throw MissingModelException(candidates.last().first { it !in updated })
+        val included = bundled(candidates.flatten().toSet())
+        // Метаданные встроенного файла берём именно из этого APK даже после обновления.
+        val local = offlineManifest + cachedManifest() + included
+        choose(candidates, local, included.keys)?.let { return@withContext it }
+        val updated = refreshManifest() + included
+        choose(candidates, updated, included.keys)
+            ?: throw MissingModelException(candidates.last().first { it !in updated })
     }
 
     internal fun choose(
         candidates: List<List<String>>,
         map: Map<String, Entry>,
+        included: Set<String> = emptySet(),
     ): Pair<Int, List<Entry>>? {
         var first: Pair<Int, List<Entry>>? = null
         for ((index, keys) in candidates.withIndex()) {
             if (keys.any { it !in map }) continue
             val entries = keys.map { map.getValue(it) }
-            if (entries.all(::isDownloaded)) return index to entries
+            if (entries.all { it.key in included || isDownloaded(it) }) return index to entries
             if (first == null) first = index to entries
         }
         return first
@@ -119,7 +140,7 @@ class ModelStore internal constructor(private val root: File) {
         } catch (error: InvalidModel) {
             // Под теми же именами могли выпустить новые модели. Обновляем весь
             // комплект, чтобы новые веса не работали со старым словарём.
-            val latest = refreshManifest()
+            val latest = refreshManifest() + bundled(entries.map { it.key })
             val updated = entries.map { old ->
                 val entry = latest[old.key] ?: throw MissingModelException(old.key)
                 check(entry.file == old.file) { "Каталог моделей изменился. Повторите запуск" }
@@ -139,14 +160,24 @@ class ModelStore internal constructor(private val root: File) {
         }
         if (missing.isEmpty()) return
         val totalBytes = missing.sumOf { it.size }.coerceAtLeast(1)
+        val available = root.usableSpace
+        if (available in 1L until totalBytes) {
+            val mb = (totalBytes + 999_999) / 1_000_000
+            error("Недостаточно места для моделей. Нужно $mb МБ, свободно ${available / 1_000_000} МБ.")
+        }
+        val included = bundled(missing.map { it.key })
         var done = 0L
         for (entry in missing) {
             val target = File(root, entry.file)
-            val label = "${entry.file} (${entry.size / 1_000_000} МБ)"
+            currentCoroutineContext().ensureActive()
+            val fromApk = included[entry.key] == entry
+            val action = if (fromApk) "Из APK" else "Загрузка"
+            val label = "$action · ${entry.file} (${entry.size / 1_000_000} МБ)"
             var lastPercent = (done * 100 / totalBytes).toInt()
             onProgress(label, lastPercent)
-            download(DOWNLOAD_BASE + entry.file, target, validate = { part ->
+            install(target, fromApk, validate = { part ->
                 if (part.length() != entry.size || !sha256(part).equals(entry.sha256, true)) {
+                    if (fromApk) error("Файл ${entry.file} в APK повреждён. Переустановите приложение.")
                     throw InvalidModel(entry.file)
                 }
             }) { bytes ->
@@ -187,6 +218,16 @@ class ModelStore internal constructor(private val root: File) {
         target.deleteRecursively()
         target.mkdirs()
 
+        withStorageHint {
+            extractZip(archive, target)
+            currentCoroutineContext().ensureActive()
+            marker.writeText(archiveHash)
+        }
+        onProgress("Распаковка $dirName", 100)
+        unpackedPath(target)
+    }
+
+    private suspend fun extractZip(archive: File, target: File) {
         ZipInputStream(archive.inputStream().buffered()).use { zip ->
             while (true) {
                 currentCoroutineContext().ensureActive()
@@ -201,15 +242,11 @@ class ModelStore internal constructor(private val root: File) {
                     out.mkdirs()
                 } else {
                     out.parentFile?.mkdirs()
-                    out.outputStream().use { output -> zip.copyTo(output) }
+                    copyToFile(zip, out) {}
                 }
                 zip.closeEntry()
             }
         }
-        marker.writeText(archiveHash)
-        onProgress("Распаковка $dirName", 100)
-
-        unpackedPath(target)
     }
 
     private fun unpackedPath(target: File): String {
@@ -233,53 +270,36 @@ class ModelStore internal constructor(private val root: File) {
     fun usedBytes(): Long =
         root.walkTopDown().filter { it.isFile }.sumOf { it.length() }
 
-    /** Проверенный временный файл заменяет старый за одну операцию. */
-    private suspend fun download(
-        url: String,
+    private suspend fun withStorageHint(action: suspend () -> Unit) {
+        try {
+            action()
+        } catch (e: IOException) {
+            val reason = e.message.orEmpty()
+            if (reason.contains("ENOSPC") || reason.contains("No space left", ignoreCase = true)) {
+                throw IOException("Не хватает места для моделей. Освободите память и повторите.", e)
+            }
+            throw e
+        }
+    }
+
+    /** Только после проверки исходного файла заменяем рабочую копию. */
+    private suspend fun install(
         target: File,
+        fromApk: Boolean,
         validate: suspend (File) -> Unit,
         onBytes: (Long) -> Unit = {},
-    ) {
+    ) = withStorageHint {
+        currentCoroutineContext().ensureActive()
         val part = File.createTempFile("download-", ".part", root)
         try {
-            var current = URL(url)
-            var redirects = 0
-            while (true) {
-                currentCoroutineContext().ensureActive()
-                require(current.protocol == "https") { "Ожидается HTTPS" }
-                val conn = (current.openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 12_000
-                    readTimeout = 15_000
-                    instanceFollowRedirects = false
-                }
-                try {
-                    val code = conn.responseCode
-                    if (code in 300..399) {
-                        val location = conn.getHeaderField("Location")
-                        check(location != null && ++redirects <= 5) { "Ошибка перенаправления для $url" }
-                        current = URL(current, location)
-                        continue
-                    }
-                    check(code == HttpURLConnection.HTTP_OK) { "HTTP $code при загрузке $url" }
-                    conn.inputStream.use { input ->
-                        part.outputStream().use { output ->
-                            val buffer = ByteArray(64 * 1024)
-                            var written = 0L
-                            while (true) {
-                                currentCoroutineContext().ensureActive()
-                                val read = input.read(buffer)
-                                if (read < 0) break
-                                output.write(buffer, 0, read)
-                                written += read
-                                onBytes(written)
-                            }
-                        }
-                    }
-                    break
-                } finally {
-                    conn.disconnect()
-                }
+            if (fromApk) {
+                val input = openAsset("offline/${target.name}")
+                    ?: error("Файл ${target.name} отсутствует в APK")
+                input.use { copyToFile(it, part, onBytes) }
+            } else {
+                (remote ?: ::fetchRemote)(target.name, part, onBytes)
             }
+            currentCoroutineContext().ensureActive()
             validate(part)
             currentCoroutineContext().ensureActive()
             Files.move(
@@ -288,6 +308,71 @@ class ModelStore internal constructor(private val root: File) {
             )
         } finally {
             part.delete()
+        }
+    }
+
+    private suspend fun copyToFile(
+        input: InputStream,
+        target: File,
+        onBytes: (Long) -> Unit,
+    ) {
+        target.outputStream().use { output ->
+            val buffer = ByteArray(64 * 1024)
+            var written = 0L
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val read = input.read(buffer)
+                if (read < 0) break
+                output.write(buffer, 0, read)
+                written += read
+                onBytes(written)
+            }
+        }
+    }
+
+    private val sources by lazy {
+        val ids = openAsset("offline/manifest.json")?.bufferedReader()?.use {
+            JSONObject(it.readText()).optJSONObject("asset_ids")
+        }
+        ModelSources { name -> ids?.optLong(name, 0L) ?: 0L }
+    }
+
+    private suspend fun fetchRemote(name: String, part: File, onBytes: (Long) -> Unit) {
+        sources.fetch(name) { url ->
+            onBytes(0L)
+            fetchUrl(url, part, onBytes)
+        }
+    }
+
+    private suspend fun fetchUrl(url: String, part: File, onBytes: (Long) -> Unit) {
+        var current = URL(url)
+        var redirects = 0
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            require(current.protocol == "https") { "Ожидается HTTPS" }
+            val conn = (current.openConnection() as HttpURLConnection).apply {
+                connectTimeout = 12_000
+                readTimeout = 15_000
+                instanceFollowRedirects = false
+                setRequestProperty("User-Agent", "OverlayTranslator-Android")
+                if (current.host == "api.github.com") {
+                    setRequestProperty("Accept", "application/octet-stream")
+                }
+            }
+            try {
+                val code = conn.responseCode
+                if (code in 300..399) {
+                    val location = conn.getHeaderField("Location")
+                    check(location != null && ++redirects <= 5) { "Ошибка перенаправления для $url" }
+                    current = URL(current, location)
+                    continue
+                }
+                if (code != HttpURLConnection.HTTP_OK) throw IOException("HTTP $code при загрузке модели")
+                conn.inputStream.use { input -> copyToFile(input, part, onBytes) }
+                break
+            } finally {
+                conn.disconnect()
+            }
         }
     }
 
@@ -311,7 +396,7 @@ class ModelStore internal constructor(private val root: File) {
 
         /** Релиз моделей в этом же репозитории. */
         const val RELEASE_TAG = "models-v1"
-        private const val REPO = "lemonmen72-svg/Translate-"
+        internal const val REPO = "lemonmen72-svg/Translate-"
         const val DOWNLOAD_BASE =
             "https://github.com/$REPO/releases/download/$RELEASE_TAG/"
         const val MANIFEST_URL = DOWNLOAD_BASE + "manifest.json"

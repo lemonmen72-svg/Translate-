@@ -30,6 +30,7 @@ import ru.translate.overlay.core.SessionState
 import ru.translate.overlay.core.Settings
 import ru.translate.overlay.core.Stage
 import ru.translate.overlay.core.ThermalGovernor
+import ru.translate.overlay.models.userMessage
 import ru.translate.overlay.overlay.SubtitleOverlay
 import ru.translate.overlay.ui.MainActivity
 
@@ -96,7 +97,7 @@ class TranslateService : LifecycleService() {
             startSession(resultCode, data)
         } catch (e: Exception) {
             Log.e(TAG, "Запуск сессии не удался", e)
-            finishSession(e.message ?: "Не удалось запустить захват звука")
+            finishSession(e.userMessage("Не удалось запустить захват звука"))
         }
         return START_NOT_STICKY
     }
@@ -157,7 +158,10 @@ class TranslateService : LifecycleService() {
                 failure = "Устройство не поддерживает библиотеку распознавания или перевода"
             } catch (e: Exception) {
                 Log.e(TAG, "Сеанс прерван", e)
-                failure = e.message ?: "Сеанс прерван"
+                val fallback = if (SessionState.stage.value is Stage.Loading) {
+                    "Не удалось подготовить модели. Повторите попытку."
+                } else "Сеанс прерван. Запустите его заново."
+                failure = e.userMessage(fallback)
             } finally {
                 runCatching { runner.release() }
                     .onFailure { Log.w(TAG, "Ошибка при освобождении моделей", it) }

@@ -11,3 +11,5 @@ out/
 *.p12
 *.pfx
 keystore.properties
+app/src/main/assets/offline/*
+!app/src/main/assets/offline/manifest.json

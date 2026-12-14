@@ -652,6 +652,9 @@ class Pipeline(
                 OpusMtTranslator.create(lang, store, beams, progress)
             }.onFailure {
                 if (it is CancellationException) throw it
+                // При сбое сети замена движка скрывала источник ошибки и запускала
+                // ещё одну загрузку, требующую интернета.
+                if (it is java.io.IOException) throw it
                 Log.w(TAG, "Opus-MT не поднялся, откатываюсь на ML Kit", it)
             }.getOrNull()
             if (opus != null) return opus

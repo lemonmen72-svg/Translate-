@@ -70,6 +70,7 @@ import ru.translate.overlay.core.Voice
 import ru.translate.overlay.models.ModelStore
 import ru.translate.overlay.models.ModelPlan
 import ru.translate.overlay.models.ModelDownloads
+import ru.translate.overlay.models.userMessage
 import ru.translate.overlay.service.TranslateService
 
 class MainActivity : ComponentActivity() {
@@ -91,6 +92,9 @@ private fun MainScreen(modifier: Modifier = Modifier) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val settings = remember { Settings(context) }
     val store = remember { ModelStore(context.applicationContext) }
+    val offline = remember(context) {
+        runCatching { (context.assets.list("offline")?.size ?: 0) > 1 }.getOrDefault(false)
+    }
     val screenScope = rememberCoroutineScope()
     var deleting by remember { mutableStateOf(false) }
     var diskUsage by remember { mutableStateOf<Long?>(null) }
@@ -147,7 +151,7 @@ private fun MainScreen(modifier: Modifier = Modifier) {
         try {
             action()
         } catch (e: Exception) {
-            failStart(e.message ?: "Не удалось открыть системный диалог")
+            failStart(e.userMessage("Не удалось открыть системный диалог. Повторите запуск."))
         }
     }
 
@@ -237,6 +241,11 @@ private fun MainScreen(modifier: Modifier = Modifier) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Text(
+                if (offline) "Офлайн-набор в APK" else "Компактная версия · модели загружаются отдельно",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Text(
                 stage.label,
                 color = if (stage is Stage.Error) MaterialTheme.colorScheme.error
                     else MaterialTheme.colorScheme.primary,
@@ -278,28 +287,72 @@ private fun MainScreen(modifier: Modifier = Modifier) {
                 Button(
                     enabled = !requesting && !deleting && !download.busy,
                     onClick = {
+                        ModelDownloads.clearStatus()
                         requesting = true
                         audioDenied = false
                         if (hasAudioPermission(context)) requestOverlay()
                         else requestStep { audioLauncher.launch(Manifest.permission.RECORD_AUDIO) }
                     },
                     modifier = Modifier.fillMaxWidth(),
-                ) { Text(if (requesting) "Ожидаю разрешения…" else "Запустить сессию") }
+                ) {
+                    Text(
+                        when {
+                            requesting -> "Ожидаю разрешения…"
+                            stage is Stage.Error -> "Повторить запуск"
+                            else -> "Запустить сессию"
+                        }
+                    )
+                }
 
                 if (download.busy) {
                     Text(download.label, fontSize = 12.sp)
-                    OutlinedButton(onClick = { ModelDownloads.cancel() }) { Text("Отменить загрузку") }
+                    OutlinedButton(onClick = { ModelDownloads.cancel() }) { Text("Отменить подготовку") }
                 } else {
-                    val extra = if (plan.needsMlKit) " + модель ML Kit" else ""
+                    val failed = download.plan == plan && download.failed
                     Text(
-                        "Полный набор около ${plan.approxMb} МБ$extra. Уже загруженные файлы сохраняются.",
+                        if (offline) {
+                            "При первом запуске нужные модели копируются из APK. " +
+                                "Для выбранных настроек потребуется около ${plan.approxMb} МБ свободного места."
+                        } else {
+                            "При первом запуске потребуется интернет. Для выбранных настроек " +
+                                "нужно около ${plan.approxMb} МБ. Готовые файлы используются повторно."
+                        },
                         fontSize = 12.sp,
                     )
+                    if (plan.needsMlKit) {
+                        Text(
+                            "ML Kit отдельно скачивает языковой пакет Google. Для работы без " +
+                                "сети выберите «Точный» в разделе «Модель перевода».",
+                            fontSize = 12.sp,
+                        )
+                    }
+                    if (download.plan == plan) {
+                        Text(
+                            download.label,
+                            color = if (failed) MaterialTheme.colorScheme.error
+                                else MaterialTheme.colorScheme.primary,
+                            fontSize = 12.sp,
+                        )
+                    }
+                    if (failed || stage is Stage.Error) {
+                        Text(
+                            if (offline) {
+                                "Без интернета доступны модели из APK и уже подготовленные файлы. " +
+                                    "Для остальных нужен доступ к сети."
+                            } else {
+                                "Без интернета выберите ранее подготовленные модели или установите " +
+                                    "версию с офлайн-набором."
+                            },
+                            fontSize = 12.sp,
+                        )
+                    }
                     OutlinedButton(
                         enabled = !requesting && !deleting,
-                        onClick = { ModelDownloads.start(plan, store) },
-                    ) { Text("Подготовить модели заранее") }
-                    if (download.plan == plan) Text(download.label, fontSize = 12.sp)
+                        onClick = {
+                            if (SessionState.stage.value is Stage.Error) SessionState.setStage(Stage.Idle)
+                            ModelDownloads.start(plan, store)
+                        },
+                    ) { Text(if (failed) "Повторить подготовку" else "Подготовить модели заранее") }
                 }
                 if (!hasAudioPermission(context)) {
                     Text(
@@ -536,7 +589,7 @@ private fun MainScreen(modifier: Modifier = Modifier) {
                 )
                 Text(voice.subtitle, fontSize = 11.sp)
                 if (voice.modelId != null) {
-                    Text("Загрузка около ${voice.approxMb} МБ", fontSize = 11.sp)
+                    Text("Размер голоса около ${voice.approxMb} МБ", fontSize = 11.sp)
                 }
                 Text(
                     "Скорость чтения: ${"%.2f".format(speechSpeed)}×",

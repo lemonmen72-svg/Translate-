@@ -12,7 +12,12 @@ import kotlinx.coroutines.flow.asStateFlow
 
 /** Загрузка по кнопке. Не требует MediaProjection и продолжает работу при повороте. */
 internal object ModelDownloads {
-    data class Status(val plan: ModelPlan? = null, val busy: Boolean = false, val label: String = "")
+    data class Status(
+        val plan: ModelPlan? = null,
+        val busy: Boolean = false,
+        val label: String = "",
+        val failed: Boolean = false,
+    )
 
     private val current = MutableStateFlow(Status())
     val status = current.asStateFlow()
@@ -35,9 +40,12 @@ internal object ModelDownloads {
                 val message = when (error) {
                     null -> "Модели подготовлены"
                     is CancellationException -> "Загрузка отменена"
-                    else -> error.message ?: "Не удалось загрузить модели"
+                    else -> error.userMessage("Не удалось подготовить модели. Повторите попытку.")
                 }
-                current.value = Status(plan, false, message)
+                current.value = Status(
+                    plan, false, message,
+                    failed = error != null && error !is CancellationException,
+                )
             }
         }
         job.start()
