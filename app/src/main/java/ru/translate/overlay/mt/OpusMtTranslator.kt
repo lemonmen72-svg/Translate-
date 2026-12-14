@@ -1,8 +1,8 @@
 package ru.translate.overlay.mt
 
-import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.ensureActive
 import ru.translate.overlay.core.SourceLang
 import ru.translate.overlay.models.ModelKeys
 import ru.translate.overlay.models.ModelStore
@@ -36,12 +36,13 @@ class OpusMtTranslator private constructor(
 
     override suspend fun translate(text: String): MtResult = withContext(Dispatchers.Default) {
         val started = System.nanoTime()
+        val jobContext = coroutineContext
         val sentences = TextSplitter.split(text)
         val out = StringBuilder(text.length + 16)
         for (sentence in sentences) {
             var current = sentence
             for (stage in stages) {
-                current = stage.translate(current)
+                current = stage.translate(current) { jobContext.ensureActive() }
                 if (current.isBlank()) break
             }
             if (current.isBlank()) continue
@@ -56,8 +57,6 @@ class OpusMtTranslator private constructor(
     }
 
     companion object {
-
-        private const val TAG = "OpusMtTranslator"
 
         /** Ключи файлов одной пары. */
         fun keysFor(pair: String): List<String> = listOf(
@@ -83,40 +82,34 @@ class OpusMtTranslator private constructor(
             val chains = lang.opusMtChains
             require(chains.isNotEmpty()) { "Для ${lang.title} перевод не нужен" }
 
-            var pairs: List<String>? = null
-            var entries: List<ModelStore.Entry> = emptyList()
-            var lastError: Throwable? = null
-            for (candidate in chains) {
-                try {
-                    entries = store.resolve(candidate.flatMap { keysFor(it) })
-                    pairs = candidate
-                    break
-                } catch (t: Throwable) {
-                    lastError = t
-                    Log.i(TAG, "Цепочка $candidate недоступна: ${t.message}")
-                }
-            }
-            if (pairs == null) {
-                throw lastError ?: IllegalStateException("Модели Opus-MT недоступны")
-            }
-
+            val (choice, entries) = store.resolveFirstAvailable(
+                chains.map { chain -> chain.flatMap { keysFor(it) } }
+            )
             store.ensure(entries, onProgress)
             val byKey = entries.associateBy { it.key }
-
-            val stages = pairs.map { pair ->
-                fun path(key: String) = store.localPath(byKey.getValue(key))
+            fun path(key: String) = store.localPath(byKey.getValue(key))
+            val stages = mutableListOf<Seq2SeqOnnx>()
+            try {
                 withContext(Dispatchers.IO) {
-                    Seq2SeqOnnx.load(
-                        encoderPath = path(ModelKeys.mtEncoder(pair)),
-                        decoderPath = path(ModelKeys.mtDecoder(pair)),
-                        sourceSpmJson = File(path(ModelKeys.mtSource(pair))).readText(),
-                        vocabJson = File(path(ModelKeys.mtTarget(pair))).readText(),
-                        metaJson = File(path(ModelKeys.mtMeta(pair))).readText(),
-                        beams = beams,
-                    )
+                    for (pair in chains[choice]) {
+                        ensureActive()
+                        stages.add(
+                            Seq2SeqOnnx.load(
+                                encoderPath = path(ModelKeys.mtEncoder(pair)),
+                                decoderPath = path(ModelKeys.mtDecoder(pair)),
+                                sourceSpmJson = File(path(ModelKeys.mtSource(pair))).readText(),
+                                vocabJson = File(path(ModelKeys.mtTarget(pair))).readText(),
+                                metaJson = File(path(ModelKeys.mtMeta(pair))).readText(),
+                                beams = beams,
+                            )
+                        )
+                    }
                 }
+                return OpusMtTranslator(stages)
+            } catch (error: Throwable) {
+                stages.forEach { runCatching { it.close() } }
+                throw error
             }
-            return OpusMtTranslator(stages)
         }
     }
 }

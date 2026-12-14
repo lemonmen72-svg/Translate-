@@ -15,6 +15,7 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import ru.translate.overlay.core.Settings
+import ru.translate.overlay.core.SessionState
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -54,16 +55,9 @@ class SubtitleOverlay(
     /** Показанные ранее фразы: держим последние [HISTORY_LINES]. */
     private val history = ArrayDeque<String>()
 
-    /** Фразы, ждущие показа. Очередь нужна, чтобы они не мелькали по секунде. */
-    private val queue = ArrayDeque<Pending>()
-
+    private val queue = CaptionQueue()
     private val handler = Handler(Looper.getMainLooper())
-    private val pumpRunnable = Runnable {
-        scheduled = false
-        pump()
-    }
-    private var scheduled = false
-    private var lastShownAtMs = 0L
+    private val pumpRunnable = Runnable { pump() }
 
     /**
      * Ширина по содержимому, а не MATCH_PARENT: при MATCH_PARENT горизонтальное
@@ -156,6 +150,7 @@ class SubtitleOverlay(
 
         windowManager.addView(container, layoutParams)
         root = container
+        container.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> clampPosition() }
         statusView = status
         previousView = previous
         translationView = translation
@@ -221,6 +216,9 @@ class SubtitleOverlay(
                         collapsed = !collapsed
                         val vis = if (collapsed) View.GONE else View.VISIBLE
                         translation.visibility = vis
+                        partialView?.visibility = if (collapsed || partialView?.text.isNullOrBlank()) {
+                            View.GONE
+                        } else View.VISIBLE
                         previousView?.visibility = when {
                             collapsed -> View.GONE
                             previousView?.text.isNullOrBlank() -> View.GONE
@@ -244,59 +242,29 @@ class SubtitleOverlay(
         statusView?.text = text
     }
 
-    /**
-     * Ставит готовую фразу в очередь показа.
-     *
-     * Метка говорящего выводится перед текстом и красит его: в диалоге две
-     * реплики подряд иначе читаются как одна мысль одного человека. Цвет берётся
-     * по номеру голоса, поэтому за репликой можно следить глазами, не вчитываясь
-     * в метку.
-     *
-     * Именно очередь, а не немедленная подстановка — это исправление того, на что
-     * жаловался пользователь: накопленная реплика резалась на предложения, они
-     * переводились подряд и сменяли друг друга за секунду, «кусок, второй, третий
-     * и сразу конец». Прочитать это было нельзя. Теперь каждая фраза висит хотя бы
-     * [MIN_VISIBLE_MS], а если фразы копятся — показ ускоряется, но ни одна не
-     * выбрасывается.
-     */
-    fun setPhrase(translated: String, source: String, speaker: String? = null) {
-        queue.addLast(Pending(translated, source, speaker))
+    fun setPhrase(translated: String, source: String, speaker: String?, endedAtMs: Long) {
+        queue.enqueue(Caption(translated, source, speaker, endedAtMs))
         pump()
     }
 
-    private class Pending(val translated: String, val source: String, val speaker: String?)
-
-    /**
-     * Показывает следующую фразу, соблюдая минимальное время на экране.
-     *
-     * При накоплении очереди время сокращается пропорционально: лучше показать
-     * быстрее, чем потерять фразу или уехать в отставание на полминуты.
-     */
+    /** Пересчитываем уже назначенный показ, если пришёл новый текст или сменился режим. */
     private fun pump() {
-        if (scheduled) return
-        if (queue.isEmpty()) return
-
-        // Делим на число ждущих фраз, а НЕ на (1 + число ждущих). В этой точке в
-        // очереди всегда лежит хотя бы та фраза, которую сейчас покажем, поэтому
-        // лишняя единица уполовинивала выдержку: заявленные 2.2 с превращались в
-        // 1.1 с даже для одиночной фразы — ровно та «секунда», которую
-        // пользователь назвал нечитаемой.
-        val minVisible = (MIN_VISIBLE_MS / queue.size.coerceAtLeast(1))
-            .coerceAtLeast(MIN_VISIBLE_FLOOR_MS)
-        val waited = SystemClock.uptimeMillis() - lastShownAtMs
-        if (waited < minVisible) {
-            scheduled = true
-            handler.postDelayed(pumpRunnable, minVisible - waited)
-            return
+        handler.removeCallbacks(pumpRunnable)
+        while (root != null) {
+            val now = SystemClock.elapsedRealtime()
+            val step = queue.poll(now, settings.syncCaptions)
+            if (step.missed > 0) SessionState.noteLate(step.missed)
+            if (step.delayMs != null) {
+                handler.postDelayed(pumpRunnable, step.delayMs)
+                return
+            }
+            val caption = step.caption ?: return
+            render(caption)
+            SessionState.captionShown(now - caption.endedAtMs)
         }
-
-        val next = queue.removeFirst()
-        lastShownAtMs = SystemClock.uptimeMillis()
-        render(next)
-        if (queue.isNotEmpty()) pump()
     }
 
-    private fun render(phrase: Pending) {
+    private fun render(phrase: Caption) {
         val previous = lastTranslation
         if (!previous.isNullOrBlank()) {
             history.addLast(previous)
@@ -304,7 +272,7 @@ class SubtitleOverlay(
             previousView?.text = history.joinToString("\n")
             previousView?.visibility = if (collapsed) View.GONE else View.VISIBLE
         }
-        lastTranslation = phrase.translated
+        lastTranslation = if (phrase.speaker != null) "${phrase.speaker}: ${phrase.translated}" else phrase.translated
         lastSpeaker = phrase.speaker
 
         translationView?.apply {
@@ -341,6 +309,7 @@ class SubtitleOverlay(
 
     /** Применяет изменённые настройки прозрачности, шрифта и второй строки. */
     fun applySettings() {
+        pump()
         (root?.background as? GradientDrawable)?.setColor(backgroundColor())
         translationView?.setTextSize(TypedValue.COMPLEX_UNIT_SP, settings.overlayFontSp)
         previousView?.setTextSize(TypedValue.COMPLEX_UNIT_SP, settings.overlayFontSp - 3f)
@@ -365,7 +334,6 @@ class SubtitleOverlay(
 
     fun hide() {
         handler.removeCallbacks(pumpRunnable)
-        scheduled = false
         queue.clear()
         history.clear()
         val view = root ?: return
@@ -380,6 +348,19 @@ class SubtitleOverlay(
         lastSpeaker = null
         sourceView = null
         partialView = null
+    }
+
+    private fun clampPosition() {
+        val view = root ?: return
+        val metrics = context.resources.displayMetrics
+        val min = dp(MIN_VISIBLE_DP).coerceAtMost(view.width).coerceAtLeast(1)
+        val x = layoutParams.x.coerceIn(min - view.width, (metrics.widthPixels - min).coerceAtLeast(1))
+        val y = layoutParams.y.coerceIn(0, (metrics.heightPixels - dp(MIN_VISIBLE_DP)).coerceAtLeast(0))
+        if (x != layoutParams.x || y != layoutParams.y) {
+            layoutParams.x = x
+            layoutParams.y = y
+            runCatching { windowManager.updateViewLayout(view, layoutParams) }
+        }
     }
 
     /** Ограничение ширины текста: девять десятых экрана. */
@@ -397,12 +378,6 @@ class SubtitleOverlay(
     private companion object {
         const val TAP_SLOP = 12
         const val MIN_VISIBLE_DP = 48
-
-        /** Сколько фраза висит на экране, если очередь пуста. */
-        const val MIN_VISIBLE_MS = 2200L
-
-        /** Ниже этого не сокращаем даже при большой очереди: иначе не прочесть. */
-        const val MIN_VISIBLE_FLOOR_MS = 600L
 
         /** Сколько прошлых фраз держать над текущей. */
         const val HISTORY_LINES = 2

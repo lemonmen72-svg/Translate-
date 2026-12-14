@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.update
  * выглядят как зависание.
  */
 sealed interface Stage {
+    data object Stopping : Stage
     data object Idle : Stage
     data object Loading : Stage
     data object Listening : Stage
@@ -34,6 +35,7 @@ sealed interface Stage {
 
     val label: String
         get() = when (this) {
+            Stopping -> "Завершаю сессию"
             Idle -> "Остановлено"
             Loading -> "Загрузка моделей"
             Listening -> "Слушаю"
@@ -49,7 +51,7 @@ sealed interface Stage {
 /** Одна переведённая фраза. */
 data class Phrase(
     val id: Long,
-    /** Момент завершения фразы по VAD, для расчёта задержки. */
+    /** Время кадра захвата по SystemClock.elapsedRealtime(). */
     val endedAtMs: Long,
     val sourceText: String,
     val translatedText: String,
@@ -69,11 +71,11 @@ data class Timings(
     val punctuationMs: Long = 0,
     val mtMs: Long = 0,
 ) {
-    /** Полная задержка пайплайна от конца фразы до готового перевода. */
+    /** Только вычисления. Задержка до показа измеряется отдельно. */
     val totalMs: Long get() = denoiseMs + asrMs + punctuationMs + mtMs
 
     fun summary(): String = buildString {
-        append("итого ${totalMs} мс")
+        append("обработка ${totalMs} мс")
         append(" (ASR $asrMs")
         if (mtMs > 0) append(", MT $mtMs")
         if (denoiseMs > 0) append(", денойз $denoiseMs")
@@ -161,8 +163,33 @@ object SessionState {
     /** Сколько сегментов сброшено именно из-за отставания пайплайна. */
     val dropped: StateFlow<Int> = _dropped.asStateFlow()
 
+    private val _audioLevel = MutableStateFlow(0)
+    private val _audioLostMs = MutableStateFlow(0L)
+    private val _noSignal = MutableStateFlow(false)
+    private val _captionLagMs = MutableStateFlow(0L)
+    private val _lateCaptions = MutableStateFlow(0)
+    private val _translatorName = MutableStateFlow("")
+    private val _speechVersion = MutableStateFlow(0)
+    val audioLevel = _audioLevel.asStateFlow()
+    val audioLostMs = _audioLostMs.asStateFlow()
+    val noSignal = _noSignal.asStateFlow()
+    val captionLagMs = _captionLagMs.asStateFlow()
+    val lateCaptions = _lateCaptions.asStateFlow()
+    val translatorName = _translatorName.asStateFlow()
+    val speechVersion = _speechVersion.asStateFlow()
+
+    fun notifySpeechSettingsChanged() { _speechVersion.update { it + 1 } }
+    fun setTranslatorName(name: String) { _translatorName.value = name }
+    fun audioMeter(level: Int, silent: Boolean) {
+        _audioLevel.value = level.coerceIn(0, 100)
+        _noSignal.value = silent
+    }
+    fun noteAudioLost(ms: Long) { _audioLostMs.update { it + ms.coerceAtLeast(0L) } }
+    fun noteLate(count: Int) { _lateCaptions.update { it + count } }
+    fun captionShown(lagMs: Long) { _captionLagMs.value = lagMs.coerceAtLeast(0L) }
+
     fun setStage(stage: Stage) {
-        _stage.value = stage
+        _stage.update { if (it is Stage.Stopping) it else stage }
     }
 
     fun publish(phrase: Phrase) {
@@ -200,8 +227,29 @@ object SessionState {
         _skipped.update { it + 1 }
     }
 
+    private fun discardPending() {
+        while (phraseEvents.tryReceive().isSuccess) { /* закончилась сессия */ }
+    }
+
+    fun finish(error: String?) {
+        discardPending()
+        _partial.value = ""
+        _current.value = null
+        _voiceEngine.value = ""
+        _speechLag.value = 0
+        audioMeter(0, false)
+        _stage.value = if (error == null) Stage.Idle else Stage.Error(error)
+    }
+
     fun reset() {
+        discardPending()
         _stage.value = Stage.Idle
+        _audioLevel.value = 0
+        _audioLostMs.value = 0L
+        _noSignal.value = false
+        _captionLagMs.value = 0L
+        _lateCaptions.value = 0
+        _translatorName.value = ""
         _current.value = null
         _partial.value = ""
         _speechLag.value = 0

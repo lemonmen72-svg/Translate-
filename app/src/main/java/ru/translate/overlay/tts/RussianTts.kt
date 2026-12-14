@@ -5,152 +5,114 @@ import android.media.AudioAttributes
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.coroutines.Continuation
-import kotlin.coroutines.resume
 
-/**
- * Озвучка системным TTS Android.
- *
- * Запасной вариант: звучит механически, зато ничего не качает и работает там, где
- * модель Piper почему-то не поднялась.
- *
- * Голос проигрывается с usage ASSISTANT, которого нет в списке захватываемых
- * (захват ловит MEDIA, GAME и UNKNOWN). Поэтому свой голос в пайплайн не
- * попадает, и глохнуть на время озвучки не нужно.
- */
+/** Системный голос Android. Неисправный движок не должен блокировать субтитры. */
 class RussianTts(context: Context) {
-
-    private val appContext: Context = context.applicationContext
-
-    /** Идёт ли проигрывание прямо сейчас. */
+    private val appContext = context.applicationContext
     val speaking = AtomicBoolean(false)
-
-    private var ready = false
     private var engine: TextToSpeech? = null
-
     private var counter = 0L
+    private val waiting = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
 
-    /**
-     * Ожидающие завершения фразы.
-     *
-     * Нужны потому, что TextToSpeech.speak возвращает управление сразу, а очереди
-     * озвучки необходимо знать, когда фраза действительно дочитана: иначе
-     * следующая наложится на текущую.
-     */
-    private val waiting = ConcurrentHashMap<String, Continuation<Unit>>()
+    suspend fun init(): Boolean {
+        var ready = false
+        try {
+            // Колбэк может прийти ещё до возврата из конструктора.
+            val result = CompletableDeferred<Int>()
+            val tts = TextToSpeech(appContext) { status -> result.complete(status) }
+            engine = tts
+            if (withTimeoutOrNull(8_000L) { result.await() } != TextToSpeech.SUCCESS) {
+                Log.w(TAG, "Системный голос не запустился")
+                return false
+            }
+            if (tts.setLanguage(Locale.forLanguageTag("ru-RU")) < TextToSpeech.LANG_AVAILABLE) {
+                Log.w(TAG, "Русский голос недоступен в системном TTS")
+                return false
+            }
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            if (tts.setAudioAttributes(attrs) != TextToSpeech.SUCCESS ||
+                tts.setOnUtteranceProgressListener(listener) != TextToSpeech.SUCCESS
+            ) {
+                Log.w(TAG, "Не удалось настроить системную озвучку")
+                return false
+            }
+            ready = true
+            return true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Инициализация системного голоса не удалась", e)
+            return false
+        } finally {
+            if (!ready) release()
+        }
+    }
 
-    suspend fun init(): Boolean = suspendCancellableCoroutine { cont ->
-        // Слушатель прогресса и атрибуты выставляются в колбэке инициализации, а
-        // не сразу после конструктора: колбэк может сработать раньше, чем
-        // присвоится поле engine, и тогда настройки применились бы к null.
-        // В первой версии из-за этого не выставлялся русский язык, и системный
-        // голос читал русский текст английским движком.
-        var created: TextToSpeech? = null
-        created = TextToSpeech(appContext) { status ->
-            val engineNow = created
-            ready = status == TextToSpeech.SUCCESS && engineNow != null
-            if (ready && engineNow != null) {
-                configure(engineNow)
-                val result = engineNow.setLanguage(Locale("ru", "RU"))
-                if (result == TextToSpeech.LANG_MISSING_DATA ||
-                    result == TextToSpeech.LANG_NOT_SUPPORTED
-                ) {
-                    Log.w(TAG, "Русский голос недоступен в системном TTS")
-                    ready = false
+    private val listener = object : UtteranceProgressListener() {
+        override fun onStart(utteranceId: String?) = Unit
+        override fun onDone(utteranceId: String?) = finish(utteranceId, true)
+
+        @Deprecated("Требуется базовым классом")
+        override fun onError(utteranceId: String?) = finish(utteranceId, false)
+        override fun onError(utteranceId: String?, errorCode: Int) = finish(utteranceId, false)
+        override fun onStop(utteranceId: String?, interrupted: Boolean) = finish(utteranceId, false)
+    }
+
+    private fun finish(id: String?, success: Boolean) {
+        if (id != null) waiting.remove(id)?.complete(success)
+    }
+
+    suspend fun speakAndWait(text: String, speed: Float) {
+        val tts = engine ?: return
+        if (text.isBlank()) return
+        val id = "u${++counter}"
+        val completion = CompletableDeferred<Boolean>()
+        val ctx = currentCoroutineContext()
+        try {
+            tts.setSpeechRate(speed.coerceIn(0.5f, 2.0f))
+            synchronized(this) {
+                ctx.ensureActive()
+                waiting[id] = completion
+                speaking.set(true)
+                check(tts.speak(text, TextToSpeech.QUEUE_ADD, null, id) == TextToSpeech.SUCCESS) {
+                    "Системный голос отклонил фразу"
                 }
             }
-            if (cont.isActive) cont.resume(ready)
-        }
-        engine = created
-        cont.invokeOnCancellation { runCatching { created.shutdown() } }
-    }
-
-    private fun configure(tts: TextToSpeech) {
-        runCatching {
-            tts.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-        }
-        tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-            override fun onStart(utteranceId: String?) {
-                speaking.set(true)
+            val done = withTimeoutOrNull(60_000L) { completion.await() }
+            if (done == null) {
+                stop()
+                Log.w(TAG, "Системный голос не сообщил о завершении фразы")
+            } else if (!done) {
+                Log.w(TAG, "Системная озвучка прервана")
             }
-
-            override fun onDone(utteranceId: String?) {
-                speaking.set(false)
-                finish(utteranceId)
-            }
-
-            @Deprecated("Требуется базовым классом")
-            override fun onError(utteranceId: String?) {
-                speaking.set(false)
-                finish(utteranceId)
-            }
-
-            override fun onError(utteranceId: String?, errorCode: Int) {
-                speaking.set(false)
-                finish(utteranceId)
-            }
-
-            override fun onStop(utteranceId: String?, interrupted: Boolean) {
-                speaking.set(false)
-                finish(utteranceId)
-            }
-        })
-    }
-
-    private fun finish(utteranceId: String?) {
-        val id = utteranceId ?: return
-        waiting.remove(id)?.let { runCatching { it.resume(Unit) } }
-    }
-
-    /**
-     * Проигрывает текст и ждёт, пока он будет дочитан.
-     *
-     * [speed] — множитель скорости речи: очередь поднимает его, когда отстаёт.
-     */
-    suspend fun speakAndWait(text: String, speed: Float) {
-        val tts = engine
-        if (tts == null || !ready || text.isBlank()) return
-
-        val id = "u${++counter}"
-        runCatching { tts.setSpeechRate(speed.coerceIn(0.5f, 2.0f)) }
-
-        suspendCancellableCoroutine<Unit> { cont ->
-            waiting[id] = cont
-            cont.invokeOnCancellation { waiting.remove(id) }
-            speaking.set(true)
-            // QUEUE_ADD, а не FLUSH: последовательность обеспечивает очередь
-            // снаружи, и обрывать уже читаемую фразу нельзя — именно из-за
-            // обрывов озвучка не работала совсем.
-            val code = tts.speak(text, TextToSpeech.QUEUE_ADD, null, id)
-            if (code != TextToSpeech.SUCCESS) {
-                waiting.remove(id)
-                speaking.set(false)
-                if (cont.isActive) cont.resume(Unit)
-            }
+        } finally {
+            waiting.remove(id)
+            speaking.set(false)
         }
     }
 
+    @Synchronized
     fun stop() {
         runCatching { engine?.stop() }
         speaking.set(false)
-        // Пробуждаем всех ожидающих, иначе очередь озвучки повиснет навсегда.
-        waiting.keys.toList().forEach { finish(it) }
+        waiting.keys.toList().forEach { finish(it, false) }
     }
 
     fun release() {
         stop()
         runCatching { engine?.shutdown() }
         engine = null
-        ready = false
     }
 
     private companion object {

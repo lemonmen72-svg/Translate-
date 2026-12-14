@@ -3,12 +3,14 @@ package ru.translate.overlay.tts
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
-import android.util.Log
 import com.k2fsa.sherpa.onnx.OfflineTts
 import com.k2fsa.sherpa.onnx.OfflineTtsConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -60,71 +62,61 @@ class PiperTts(
 
     private var track: AudioTrack? = null
 
-    /** Признак остановки сессии: только он обрывает проигрывание. */
-    @Volatile
-    private var cancelled = false
-
-    /**
-     * Синтезирует и проигрывает текст, возвращая управление, когда звук
-     * действительно закончился.
-     *
-     * Дожидаться конца обязательно: очередь читает фразы подряд, и если вернуть
-     * управление раньше, следующая фраза наложится на текущую.
-     */
+    /** Вызовы сериализует SpeechQueue. Прерванный синтез нельзя выводить после включения. */
     suspend fun speakAndWait(text: String, speed: Float) = withContext(Dispatchers.IO) {
-        if (text.isBlank() || cancelled) return@withContext
-        speaking.set(true)
+        if (text.isBlank()) return@withContext
+        ensureActive()
+        val audio = tts.generate(
+            text = text,
+            sid = speakerId,
+            speed = speed.coerceIn(0.5f, 2.0f),
+        )
+        ensureActive()
+        if (audio.samples.isEmpty()) return@withContext
         try {
-            val audio = tts.generate(
-                text = text,
-                sid = speakerId,
-                speed = speed.coerceIn(0.5f, 2.0f),
-            )
-            if (!cancelled) play(audio.samples)
-        } catch (t: Throwable) {
-            Log.w(TAG, "Синтез не удался", t)
+            play(audio.samples)
+        } catch (e: Exception) {
+            // Отменённая фраза не должна оставаться в системном буфере.
+            stop()
+            throw e
         } finally {
             speaking.set(false)
         }
     }
 
-    private fun play(samples: FloatArray) {
-        if (samples.isEmpty()) return
-        val player = ensureTrack()
-        player.play()
-
+    private suspend fun play(samples: FloatArray) {
+        val ctx = currentCoroutineContext()
+        val player = synchronized(this) {
+            ctx.ensureActive()
+            ensureTrack()
+        }
+        // Короткое слово может не заполнить порог запуска. Дополняем тишиной
+        // до одного буфера, чтобы первый же короткий ответ прозвучал и на Android 10.
+        val frames = if (samples.size < player.bufferSizeInFrames) {
+            samples.copyOf(player.bufferSizeInFrames)
+        } else samples
+        val initialHead = player.playbackHeadPosition
+        val deadline = System.nanoTime() + frames.size * 1_000_000_000L / sampleRate + TIMEOUT_NS
         var offset = 0
-        while (offset < samples.size && !cancelled) {
-            val count = minOf(CHUNK, samples.size - offset)
-            val written = player.write(samples, offset, count, AudioTrack.WRITE_BLOCKING)
-            if (written <= 0) break
+        while (offset < frames.size) {
+            check(System.nanoTime() < deadline) { "Не удалось записать звук в AudioTrack" }
+            val written = synchronized(this) {
+                ctx.ensureActive()
+                val count = player.write(frames, offset, frames.size - offset, AudioTrack.WRITE_NON_BLOCKING)
+                if (offset == 0 && count > 0) {
+                    player.play()
+                    speaking.set(true)
+                }
+                count
+            }
+            check(written >= 0) { "Ошибка AudioTrack (код $written)" }
+            if (written == 0) delay(8)
             offset += written
         }
-        if (cancelled) return
-
-        // write() возвращается, когда сэмплы легли в буфер, а не когда они
-        // прозвучали. Без ожидания хвоста следующая фраза оборвала бы конец
-        // текущей — теряются последние слова каждого предложения.
-        awaitDrain(player, offset)
-    }
-
-    /** Ждёт, пока позиция воспроизведения догонит записанное. */
-    private fun awaitDrain(player: AudioTrack, totalFrames: Int) {
-        val deadline = System.nanoTime() + TAIL_TIMEOUT_NS
-        while (!cancelled && System.nanoTime() < deadline) {
-            // getPlaybackHeadPosition возвращает Int и переполняется примерно
-            // через 27 часов непрерывного проигрывания на 22 кГц. Для фразы это
-            // неважно, но берём беззнаковое значение на случай переполнения.
-            val played = player.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-            if (played >= totalFrames) return
-            val remaining = totalFrames - played
-            val waitMs = (remaining * 1000L / sampleRate).coerceIn(5L, 200L)
-            try {
-                Thread.sleep(waitMs)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                return
-            }
+        // Позиция AudioTrack общая для всех фраз и переполняется через 2^32 кадра.
+        while (playedSince(initialHead, player.playbackHeadPosition) < offset.toLong()) {
+            check(System.nanoTime() < deadline) { "Озвучка не завершилась вовремя" }
+            delay(10)
         }
     }
 
@@ -150,22 +142,22 @@ class PiperTts(
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build()
             )
-            // Секунда буфера: с коротким буфером на загруженном процессоре звук
-            // рвётся, а распознавание процессор загружает постоянно.
-            .setBufferSizeInBytes(maxOf(minBuffer, sampleRate * 4))
+            // 200 мс моно PCM float, но не меньше системного минимума.
+            .setBufferSizeInBytes(maxOf(minBuffer, (sampleRate / 5) * 4))
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
         track = created
         return created
     }
 
+    @Synchronized
     fun stop() {
-        cancelled = true
         speaking.set(false)
         runCatching { track?.pause() }
         runCatching { track?.flush() }
     }
 
+    /** Вызывается после полного завершения работника озвучки. */
     fun release() {
         stop()
         runCatching { track?.release() }
@@ -174,13 +166,9 @@ class PiperTts(
     }
 
     private companion object {
-        const val TAG = "PiperTts"
-        const val CHUNK = 4096
-
-        /**
-         * Страховка от вечного ожидания хвоста, если AudioTrack встал.
-         * Десять секунд заведомо больше любого одного предложения.
-         */
-        const val TAIL_TIMEOUT_NS = 10_000_000_000L
+        const val TIMEOUT_NS = 5_000_000_000L
     }
 }
+
+internal fun playedSince(start: Int, now: Int): Long =
+    (now.toLong() - start.toLong()) and 0xFFFF_FFFFL

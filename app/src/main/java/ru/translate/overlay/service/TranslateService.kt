@@ -1,9 +1,12 @@
 package ru.translate.overlay.service
 
+import android.Manifest
+import android.app.Activity
 import android.app.Notification
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -13,8 +16,11 @@ import android.os.Looper
 import android.util.Log
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import ru.translate.overlay.App
 import ru.translate.overlay.BuildConfig
@@ -46,22 +52,15 @@ class TranslateService : LifecycleService() {
     private lateinit var settings: Settings
     private lateinit var thermal: ThermalGovernor
     private var overlay: SubtitleOverlay? = null
-    private var pipeline: Pipeline? = null
     private var projection: MediaProjection? = null
+    private var projectionCallback: MediaProjection.Callback? = null
     private var sessionJob: Job? = null
+    private var observers: Job? = null
+    private var latestStartId = 0
+    private var stopping = false
+    private var destroyed = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
-
-    /**
-     * Система может остановить проекцию сама — например, когда пользователь
-     * нажимает «Остановить» в системном уведомлении о записи экрана.
-     */
-    private val projectionCallback = object : MediaProjection.Callback() {
-        override fun onStop() {
-            Log.i(TAG, "MediaProjection остановлена системой")
-            stopSession()
-        }
-    }
 
     override fun onCreate() {
         super.onCreate()
@@ -71,32 +70,39 @@ class TranslateService : LifecycleService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
-
-        when (intent?.action) {
-            ACTION_STOP -> {
-                stopSession()
-                return START_NOT_STICKY
-            }
-        }
-
-        // Уведомление поднимается до getMediaProjection: на Android 14+ проекция
-        // требует уже работающего foreground service нужного типа.
-        startForegroundWithType()
-
-        val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
-        val data: Intent? = intent?.getParcelableExtra(EXTRA_DATA)
-        if (resultCode == 0 || data == null) {
-            SessionState.setStage(Stage.Error("нет согласия на захват звука"))
-            stopSelf()
+        latestStartId = startId
+        if (intent?.action == ACTION_STOP) {
+            if (sessionJob == null) stopSelfResult(startId) else requestStop()
             return START_NOT_STICKY
         }
+        // В том числе не запускаем новую сессию, пока старая завершает JNI-вызовы.
+        if (sessionJob != null) return START_NOT_STICKY
 
-        startSession(resultCode, data)
+        stopping = false
+        SessionState.reset()
+        SessionState.setStage(Stage.Loading)
+        try {
+            val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
+            val data: Intent? = intent?.getParcelableExtra(EXTRA_DATA)
+            check(resultCode == Activity.RESULT_OK && data != null) {
+                "Согласие на захват звука не получено"
+            }
+            check(checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED) {
+                "Разрешите доступ к микрофону для захвата системного звука"
+            }
+            // На Android 14+ тип сервиса должен быть указан до getMediaProjection.
+            startForegroundWithType()
+            startSession(resultCode, data)
+        } catch (e: Exception) {
+            Log.e(TAG, "Запуск сессии не удался", e)
+            finishSession(e.message ?: "Не удалось запустить захват звука")
+        }
         return START_NOT_STICKY
     }
 
     private fun startForegroundWithType() {
-        val notification = buildNotification(Stage.Loading)
+        val notification = buildNotification(Stage.Loading.label)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
@@ -109,97 +115,104 @@ class TranslateService : LifecycleService() {
     }
 
     private fun startSession(resultCode: Int, data: Intent) {
-        if (sessionJob != null) return
-
-        val manager =
-            getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        val mediaProjection = try {
-            manager.getMediaProjection(resultCode, data)
-        } catch (t: Throwable) {
-            Log.e(TAG, "getMediaProjection не сработал", t)
-            SessionState.setStage(Stage.Error(t.message ?: "захват недоступен"))
-            stopSelf()
-            return
+        val manager = checkNotNull(getSystemService(MediaProjectionManager::class.java)) {
+            "Устройство не поддерживает захват звука приложений"
         }
-        if (mediaProjection == null) {
-            SessionState.setStage(Stage.Error("захват недоступен"))
-            stopSelf()
-            return
+        val mediaProjection = checkNotNull(manager.getMediaProjection(resultCode, data)) {
+            "Захват звука недоступен"
         }
-
-        mediaProjection.registerCallback(projectionCallback, mainHandler)
         projection = mediaProjection
-
-        thermal.start()
-        showOverlay()
-        observeState()
-
-        val runner = Pipeline(applicationContext, settings, thermal)
-        pipeline = runner
-        // Строго не Main: сбор кадров дёргает VAD через JNI около 31 раза в
-        // секунду, в главном потоке это ANR.
-        sessionJob = lifecycleScope.launch(Dispatchers.Default) {
-            try {
-                runner.run(mediaProjection, this)
-            } catch (t: Throwable) {
-                Log.e(TAG, "Сессия упала", t)
-                SessionState.setStage(Stage.Error(t.message ?: "сессия прервана"))
-            } finally {
-                // Освобождаем ЗДЕСЬ, а не в stopSession. Раньше это делал главный
-                // поток сразу после sessionJob.cancel(), не дожидаясь конца работы:
-                // отмена корутины кооперативная, и эта корутина могла быть внутри
-                // нативного вызова. Освобождение нативных объектов под ним — не
-                // исключение Kotlin, а падение всего процесса.
-                runCatching { runner.release() }
-                stopSession()
+        val callback = object : MediaProjection.Callback() {
+            override fun onStop() {
+                if (projection === mediaProjection) requestStop()
             }
         }
-    }
+        projectionCallback = callback
+        mediaProjection.registerCallback(callback, mainHandler)
 
-    private fun showOverlay() {
-        mainHandler.post {
-            val view = SubtitleOverlay(this, settings)
-            runCatching { view.show() }
-                .onFailure { Log.e(TAG, "Оверлей не показался", it) }
-            overlay = view
+        val view = SubtitleOverlay(this, settings)
+        try {
+            view.show()
+        } catch (e: Exception) {
+            throw IllegalStateException(
+                "Не удалось показать субтитры. Проверьте разрешение «Поверх других приложений».",
+                e,
+            )
+        }
+        overlay = view
+        thermal.start()
+        observers = observeState()
+
+        val runner = Pipeline(applicationContext, settings, thermal)
+        var failure: String? = null
+        val job = lifecycleScope.launch(Dispatchers.Default) {
+            try {
+                // Ждём и дочерние корутины, включая озвучку, до освобождения JNI.
+                coroutineScope { runner.run(mediaProjection, this) }
+                failure = (SessionState.stage.value as? Stage.Error)?.message
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: LinkageError) {
+                Log.e(TAG, "Не загрузилась нативная библиотека", e)
+                failure = "Устройство не поддерживает библиотеку распознавания или перевода"
+            } catch (e: Exception) {
+                Log.e(TAG, "Сеанс прерван", e)
+                failure = e.message ?: "Сеанс прерван"
+            } finally {
+                runCatching { runner.release() }
+                    .onFailure { Log.w(TAG, "Ошибка при освобождении моделей", it) }
+            }
+        }
+        sessionJob = job
+        // Срабатывает даже при отмене до фактического запуска рабочей корутины.
+        job.invokeOnCompletion {
+            mainHandler.post {
+                if (sessionJob === job) finishSession(failure)
+            }
         }
     }
 
     /** Переносит состояние пайплайна в оверлей и в уведомление. */
-    private fun observeState() {
-        lifecycleScope.launch {
-            SessionState.stage.collect { stage ->
-                overlay?.setStatus(stage.label)
-                notify(buildNotification(stage))
+    private fun observeState(): Job = lifecycleScope.launch {
+        launch {
+            combine(SessionState.stage, SessionState.noSignal) { stage, silent ->
+                if (stage is Stage.Listening && silent) "Нет звука" else stage.label
+            }.collect { label ->
+                overlay?.setStatus(label)
+                notify(buildNotification(label))
             }
         }
-        lifecycleScope.launch {
+        launch {
             // Канал, а не StateFlow: подряд идущие фразы одной реплики StateFlow
             // конфлейтит, и текст молча пропадал.
             SessionState.phrases.collect { phrase ->
-                overlay?.setPhrase(phrase.translatedText, phrase.sourceText, phrase.speaker)
+                overlay?.setPhrase(
+                    phrase.translatedText, phrase.sourceText, phrase.speaker, phrase.endedAtMs,
+                )
             }
         }
-        lifecycleScope.launch {
+        launch {
             // Предварительная гипотеза распознавания: показывается до перевода,
             // чтобы задержка была видна как работа, а не как зависание.
             SessionState.partial.collect { text ->
                 overlay?.setPartial(text)
             }
         }
-        lifecycleScope.launch {
+        launch {
             SessionState.overlaySettingsVersion.collect {
                 overlay?.applySettings()
             }
         }
-        lifecycleScope.launch {
+        launch {
             thermal.level.collect { level ->
-                if (level != ThermalGovernor.Level.NORMAL && settings.thermalThrottle) {
+                if (level != ThermalGovernor.Level.NORMAL && settings.thermalThrottle &&
+                    SessionState.stage.value !is Stage.Loading
+                ) {
                     SessionState.setStage(
                         Stage.Throttled(
                             when (level) {
-                                ThermalGovernor.Level.MILD -> "телефон тёплый, реже распознаю"
-                                else -> "телефон горячий, отключил лишнее"
+                                ThermalGovernor.Level.MILD -> "телефон нагревается"
+                                else -> "телефон горячий, нагрузка ограничена"
                             }
                         )
                     )
@@ -208,39 +221,55 @@ class TranslateService : LifecycleService() {
         }
     }
 
-    /**
-     * Останавливает сессию.
-     *
-     * Зовётся из двух мест: по кнопке «Стоп» с главного потока и из finally самой
-     * сессионной корутины. Поэтому пайплайн здесь не освобождается — это делает
-     * корутина, когда действительно закончила работу. Отсюда только отмена, а
-     * освобождение придёт следом само.
-     */
-    private fun stopSession() {
+    /** Управление сеансом и окном выполняется только на главном потоке. */
+    private fun requestStop() {
+        if (stopping) return
+        stopping = true
+        SessionState.setStage(Stage.Stopping)
         sessionJob?.cancel()
-        sessionJob = null
-        runCatching { projection?.unregisterCallback(projectionCallback) }
-        runCatching { projection?.stop() }
+        releaseProjection()
+    }
+
+    private fun releaseProjection() {
+        val active = projection ?: return
         projection = null
-        pipeline = null
+        projectionCallback?.let { runCatching { active.unregisterCallback(it) } }
+        projectionCallback = null
+        runCatching { active.stop() }
+    }
+
+    private fun finishSession(error: String?) {
+        observers?.cancel()
+        observers = null
+        releaseProjection()
         thermal.stop()
-        mainHandler.post { overlay?.hide(); overlay = null }
-        SessionState.reset()
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        overlay?.hide()
+        overlay = null
+        sessionJob = null
+        SessionState.finish(error)
+        if (!destroyed) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelfResult(latestStartId)
+        }
     }
 
     override fun onDestroy() {
-        runCatching { stopSession() }
+        destroyed = true
+        if (sessionJob != null) {
+            requestStop()
+            overlay?.hide()
+            overlay = null
+        }
+        // Причину ошибки сохраняем до следующего запуска.
         super.onDestroy()
     }
 
     private fun notify(notification: Notification) {
         val manager = getSystemService(android.app.NotificationManager::class.java)
-        runCatching { manager.notify(NOTIFICATION_ID, notification) }
+        runCatching { manager?.notify(NOTIFICATION_ID, notification) }
     }
 
-    private fun buildNotification(stage: Stage): Notification {
+    private fun buildNotification(label: String): Notification {
         val open = PendingIntent.getActivity(
             this,
             0,
@@ -257,7 +286,7 @@ class TranslateService : LifecycleService() {
             .setContentTitle(
                 "${getString(R.string.app_name)} ${BuildConfig.VERSION_NAME}"
             )
-            .setContentText(stage.label)
+            .setContentText(label)
             .setSmallIcon(R.drawable.ic_launcher)
             .setContentIntent(open)
             .setOngoing(true)

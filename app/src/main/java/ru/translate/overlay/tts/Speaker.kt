@@ -34,7 +34,7 @@ interface Speaker {
      */
     suspend fun speakAndWait(text: String, speed: Float)
 
-    /** Обрывает проигрывание. Зовётся только при остановке сессии. */
+    /** Прерывает текущую фразу, сохраняя возможность читать следующие. */
     fun stop()
 
     fun release()

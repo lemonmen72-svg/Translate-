@@ -1,46 +1,50 @@
 package ru.translate.overlay.capture
 
-import android.annotation.SuppressLint
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.projection.MediaProjection
-import android.util.Log
+import android.os.SystemClock
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.BufferOverflow
-import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
-import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.Dispatchers
-import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.concurrent.thread
+import kotlin.math.sqrt
 
-/**
- * Захват аудио, которое проигрывают другие приложения.
- *
- * Порядок вызовов вокруг MediaProjection на Android 14/15 строгий, но он
- * относится к получению самой проекции (см. TranslateService). Здесь мы уже
- * получили готовый [MediaProjection] и только читаем поток.
- *
- * Захватываются только потоки с usage MEDIA / GAME / UNKNOWN — этого хватает
- * для видеоконтента, но не для VoIP и не для ассистента.
- */
-class AudioCapture(private val projection: MediaProjection) {
+/** Метка конца кадра по монотонным часам. Нумерация начинается до очереди. */
+data class AudioFrame(
+    val samples: FloatArray,
+    val sequence: Long,
+    val capturedAtMs: Long,
+    val rms: Float,
+)
 
-    private val running = AtomicBoolean(false)
+internal fun pcmFrame(data: ShortArray, sequence: Long, capturedAtMs: Long): AudioFrame {
+    require(data.isNotEmpty())
+    var energy = 0.0
+    val samples = FloatArray(data.size) { i ->
+        val sample = data[i] / 32768f
+        energy += sample.toDouble() * sample
+        sample
+    }
+    return AudioFrame(samples, sequence, capturedAtMs, sqrt(energy / samples.size).toFloat())
+}
 
-    /**
-     * Поток кадров PCM float в диапазоне [-1, 1], 16 кГц моно.
-     *
-     * Буфер намеренно маленький с DROP_OLDEST: если потребитель не успевает,
-     * лучше потерять кадр, чем накопить отставание (docs/01-research.md §11).
-     * На этой стадии сброс почти невозможен — VAD дешёвый, — но политика должна
-     * быть единой по всему пайплайну.
-     */
-    @SuppressLint("MissingPermission")
-    fun frames(): Flow<FloatArray> = callbackFlow {
+/** Захват звука приложений, которые разрешили запись воспроизведения. */
+class AudioCapture(private val context: Context, private val projection: MediaProjection) {
+    fun frames(): Flow<AudioFrame> = flow {
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            throw SecurityException("Нет разрешения на запись звука. Разрешите доступ в настройках.")
+        }
         val config = AudioPlaybackCaptureConfiguration.Builder(projection)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
             .addMatchingUsage(AudioAttributes.USAGE_GAME)
@@ -58,63 +62,62 @@ class AudioCapture(private val projection: MediaProjection) {
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
         )
-        val bufferBytes = maxOf(minBuffer, FRAME_SAMPLES * 2 * 4)
+        check(minBuffer > 0) { "Не удалось настроить запись звука 16 кГц" }
 
         val record = AudioRecord.Builder()
             .setAudioFormat(format)
-            .setBufferSizeInBytes(bufferBytes)
+            .setBufferSizeInBytes(maxOf(minBuffer, FRAME_SAMPLES * 2 * 8))
             .setAudioPlaybackCaptureConfig(config)
             .build()
 
-        if (record.state != AudioRecord.STATE_INITIALIZED) {
-            record.release()
-            close(IllegalStateException("AudioRecord не инициализировался"))
-            return@callbackFlow
-        }
-
-        running.set(true)
-        record.startRecording()
-
-        val worker = thread(name = "audio-capture", isDaemon = true) {
-            val shorts = ShortArray(FRAME_SAMPLES)
-            while (running.get()) {
-                val read = record.read(shorts, 0, shorts.size)
-                if (read <= 0) {
-                    // ERROR_INVALID_OPERATION приходит, когда проекция уже
-                    // остановлена системой — это нормальное завершение.
-                    if (read < 0) {
-                        Log.w(TAG, "AudioRecord.read вернул $read, останавливаюсь")
-                        break
-                    }
-                    continue
-                }
-                val floats = FloatArray(read)
-                for (i in 0 until read) {
-                    floats[i] = shorts[i] / 32768f
-                }
-                trySend(floats)
+        // Один владелец записи. Неблокирующее чтение позволяет завершить сессию
+        // даже при остановившемся аудиосервере. Исключения уходят в collect.
+        try {
+            check(record.state == AudioRecord.STATE_INITIALIZED) { "Не удалось создать аудиозапись" }
+            record.startRecording()
+            check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                "Система не разрешила начать запись звука"
             }
-        }
-
-        awaitClose {
-            running.set(false)
-            worker.join(500)
+            val pcm = ShortArray(FRAME_SAMPLES)
+            var offset = 0
+            var sequence = 0L
+            var lastDataAt = SystemClock.elapsedRealtime()
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val count = record.read(pcm, offset, pcm.size - offset, AudioRecord.READ_NON_BLOCKING)
+                val now = SystemClock.elapsedRealtime()
+                when {
+                    count == AudioRecord.ERROR_DEAD_OBJECT ->
+                        error("Системная запись прервалась. Запустите сессию заново.")
+                    count < 0 -> error("Ошибка чтения звука (код $count). Запустите сессию заново.")
+                    count == 0 -> {
+                        // Тишина в аудиопотоке тоже даёт сэмплы. Здесь данных совсем нет.
+                        check(now - lastDataAt < STALL_MS) {
+                            "Система перестала передавать звук. Запустите сессию заново."
+                        }
+                        delay(8)
+                    }
+                    else -> {
+                        lastDataAt = now
+                        offset += count
+                        // Silero требует ровно 512 отсчётов, read может вернуть меньше.
+                        if (offset == pcm.size) {
+                            emit(pcmFrame(pcm, sequence++, now))
+                            offset = 0
+                        }
+                    }
+                }
+            }
+        } finally {
             runCatching { record.stop() }
-            runCatching { record.release() }
+            record.release()
         }
-    }
-        .buffer(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    }.buffer(capacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
         .flowOn(Dispatchers.IO)
 
     companion object {
         const val SAMPLE_RATE = 16_000
-
-        /**
-         * 512 сэмплов — размер окна Silero VAD на 16 кГц. Читаем ровно кадрами
-         * VAD, чтобы не заводить лишнюю буферизацию между стадиями.
-         */
         const val FRAME_SAMPLES = 512
-
-        private const val TAG = "AudioCapture"
+        private const val STALL_MS = 5_000L
     }
 }

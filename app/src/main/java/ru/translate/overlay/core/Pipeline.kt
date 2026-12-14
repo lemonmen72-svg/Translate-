@@ -3,6 +3,14 @@ package ru.translate.overlay.core
 import android.content.Context
 import android.media.projection.MediaProjection
 import android.util.Log
+import android.os.SystemClock
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.collect
+import ru.translate.overlay.capture.AudioFrame
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -41,7 +49,7 @@ import java.util.concurrent.atomic.AtomicReference
  *
  * Два режима распознавания.
  *
- * **Потоковый** (по умолчанию): модель обрабатывает поток чанками по 160 мс и
+ * **Потоковый** (по умолчанию): модель обрабатывает поток чанками выбранного размера и
  * после каждого отдаёт текущую гипотезу. Готовые предложения уходят в перевод
  * сразу, ждать паузы в речи не нужно. Это ответ на главную претензию к первой
  * версии — там пайплайн ждал тишины, а на непрерывном закадровом тексте пауз
@@ -79,6 +87,7 @@ class Pipeline(
         val endedAtMs: Long,
         val asrMs: Long,
         val segmentDurationMs: Long,
+        val denoiseMs: Long = 0,
         /** Звук реплики для определения голоса, или null, если он не нужен. */
         val audio: FloatArray? = null,
         /** Сколько в [audio] секунд именно речи. */
@@ -94,15 +103,15 @@ class Pipeline(
         val forced: Boolean = false,
     )
 
-    /**
-     * Слот на одну реплику с вытеснением старой.
-     *
-     * Именно AtomicReference, а не Channel с DROP_OLDEST: канал вытесняет молча,
-     * а сброшенные фразы надо посчитать и показать — иначе пропуски выглядят как
-     * зависание.
-     */
-    private val pending = AtomicReference<Utterance?>(null)
-    private val signal = Channel<Unit>(Channel.CONFLATED)
+    // Короткий запас для диалога, когда перевод одной реплики на время задержался.
+    private val pending = Channel<Utterance>(
+        capacity = 3,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        onUndeliveredElement = { if (SessionState.stage.value !is Stage.Stopping) SessionState.noteDropped() },
+    )
+    private val monitor = AudioMonitor()
+    private var needsTranslation = false
+    private var voiceRequested = false
 
     private val phraseId = AtomicLong(0)
 
@@ -124,7 +133,7 @@ class Pipeline(
     private var recentAudio: RecentAudio? = null
 
     /** Обрывок фразы, ждущий продолжения, и момент, когда он пришёл. */
-    private class Held(val text: String, val atMs: Long, val speaker: String?)
+    private class Held(val text: String, val atMs: Long, val speaker: String?, val last: Utterance)
 
     private val heldFragment = AtomicReference<Held?>(null)
 
@@ -132,14 +141,11 @@ class Pipeline(
         val lang = settings.sourceLang
         val profile = settings.profile
 
+        needsTranslation = lang.needsTranslation
         SessionState.setStage(Stage.Loading)
-        try {
-            prepare(lang, profile)
-        } catch (t: Throwable) {
-            Log.e(TAG, "Модели не загрузились", t)
-            SessionState.setStage(Stage.Error(t.message ?: "модели не загрузились"))
-            return
-        }
+        LoadProgress.clear()
+        prepare(lang, profile)
+        currentCoroutineContext().ensureActive()
 
         SessionState.setStage(Stage.Listening)
 
@@ -155,6 +161,20 @@ class Pipeline(
             ).also { it.start(scope) }
         }
 
+        val voiceControl = scope.launch {
+            SessionState.speechVersion.collect {
+                val active = settings.tts
+                speech?.setEnabled(active)
+                SessionState.setVoiceEngine(
+                    when {
+                        !active -> "выключена"
+                        speaker != null -> speaker!!.name
+                        speech == null && !voiceRequested -> "со следующей сессии"
+                        else -> "недоступна"
+                    }
+                )
+            }
+        }
         val consumer = scope.launch(Dispatchers.Default) { consumeUtterances() }
 
         try {
@@ -164,40 +184,34 @@ class Pipeline(
                 collectOffline(projection)
             }
         } finally {
-            flushTail()
-            // Обрывок, зависший в ожидании продолжения, надо перевести: иначе
-            // последняя фраза сессии просто исчезнет.
-            runCatching { flushHeld(force = true) }
-
-            // Именно cancelAndJoin, а не cancel: отмена корутины кооперативная, и
-            // потребитель, зашедший в нативный вызов (эмбеддинг голоса, перевод),
-            // продолжит работать. Если сразу после этого освободить нативные
-            // объекты, получится обращение по освобождённому указателю — падение
-            // всего процесса, которое не ловится runCatching. NonCancellable нужен
-            // потому, что сюда мы попадаем как раз по отмене, и join без него
-            // бросил бы исключение немедленно.
-            withContext(kotlinx.coroutines.NonCancellable) {
-                runCatching { consumer.cancelAndJoin() }
-                runCatching { speech?.stop() }
+            // Прекращаем передачу фраз перед освобождением нативных моделей.
+            // Новый перевод на пути отмены запускать нельзя.
+            withContext(NonCancellable) {
+                voiceControl.cancelAndJoin()
+                consumer.cancelAndJoin()
+                speech?.stopAndJoin()
+                pending.cancel()
             }
         }
+    }
+
+    private fun skipFrame(frame: AudioFrame): Boolean {
+        monitor.accept(frame.sequence, frame.capturedAtMs, frame.rms)
+        return settings.muteWhileSpeaking && speaker?.isSpeaking == true
     }
 
     /** Потоковый режим: текст появляется по ходу речи. */
     private suspend fun collectStreaming(projection: MediaProjection) {
         val asr = streaming ?: return
-        AudioCapture(projection).frames().collect { frame ->
-            // Пропускаем кадры на время озвучки только если пользователь сам
-            // включил эту страховку: озвучка идёт с usage ASSISTANT и в захват
-            // не попадает, а глохнуть на время чтения длинной фразы — ровно та
-            // проблема, из-за которой перевод «не начинался».
-            if (settings.muteWhileSpeaking && speaker?.isSpeaking == true) return@collect
-
+        var asrNanos = 0L
+        AudioCapture(context, projection).frames().collect { captured ->
+            if (skipFrame(captured)) return@collect
+            val frame = captured.samples
             recentAudio?.append(frame)
 
             val started = System.nanoTime()
             val update = asr.push(frame)
-            val elapsed = (System.nanoTime() - started) / 1_000_000
+            asrNanos += System.nanoTime() - started
 
             when (update) {
                 is StreamingAsr.Update.Partial -> {
@@ -208,6 +222,8 @@ class Pipeline(
                 }
 
                 is StreamingAsr.Update.Final -> {
+                    val elapsed = asrNanos / 1_000_000
+                    asrNanos = 0L
                     SessionState.setPartial("")
                     // Буфер вычитывается до проверки на мусор, а не после: иначе
                     // звук отброшенной реплики остался бы в буфере и попал в
@@ -228,7 +244,7 @@ class Pipeline(
                         offer(
                             Utterance(
                                 text = update.text,
-                                endedAtMs = System.currentTimeMillis(),
+                                endedAtMs = captured.capturedAtMs,
                                 asrMs = elapsed,
                                 segmentDurationMs = 0,
                                 audio = utteranceAudio,
@@ -245,53 +261,53 @@ class Pipeline(
     }
 
     /** Офлайн-режим: VAD режет на фразы, Whisper распознаёт целиком. */
-    private suspend fun collectOffline(projection: MediaProjection) {
-        val vadGate = vad ?: return
-        val recognizer = offlineAsr ?: return
-        AudioCapture(projection).frames().collect { frame ->
-            if (settings.muteWhileSpeaking && speaker?.isSpeaking == true) return@collect
-
-            for (samples in vadGate.push(frame)) {
-                val segment = Segment(samples, System.currentTimeMillis())
-                val prepared = maybeDenoise(segment.samples)
-                val result: AsrResult =
-                    withContext(Dispatchers.Default) { recognizer.transcribe(prepared) }
-                val verdict =
-                    HallucinationFilter.check(result.text, segment.durationMs)
-                if (verdict is HallucinationFilter.Verdict.Reject) {
-                    SessionState.noteSkipped()
-                    SessionState.setStage(Stage.Skipped(verdict.reason))
-                    continue
+    private suspend fun collectOffline(projection: MediaProjection) = coroutineScope {
+        val vadGate = checkNotNull(vad)
+        val recognizer = checkNotNull(offlineAsr)
+        // VAD не ждёт завершения Whisper. При перегрузке учитываем пропуск целой
+        // реплики вместо незаметной потери начала следующей на уровне PCM.
+        val segments = Channel<Segment>(
+            capacity = 3,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST,
+            onUndeliveredElement = { if (isActive) SessionState.noteDropped() },
+        )
+        launch {
+            try {
+                AudioCapture(context, projection).frames().collect { captured ->
+                    if (skipFrame(captured)) return@collect
+                    for (samples in vadGate.push(captured.samples)) {
+                        segments.trySend(Segment(samples, captured.capturedAtMs))
+                    }
                 }
-                offer(
-                    Utterance(
-                        text = result.text,
-                        endedAtMs = segment.endedAtMs,
-                        asrMs = result.elapsedMs,
-                        segmentDurationMs = segment.durationMs,
-                        // На эмбеддинг идёт исходный звук, а не прошедший
-                        // шумоподавление: денойз меняет тембр, а именно по тембру
-                        // и различаются голоса.
-                        audio = if (tagger != null) segment.samples else null,
-                        // В офлайн-режиме отрезок пришёл от VAD, то есть это уже
-                        // речь целиком, и мерить речевую часть отдельно не нужно.
-                        speechSeconds = segment.durationMs / 1000f,
-                    )
+            } finally {
+                segments.close()
+            }
+        }
+        for (segment in segments) {
+            ensureActive()
+            SessionState.setStage(Stage.Recognizing)
+            val started = System.nanoTime()
+            val prepared = maybeDenoise(segment.samples)
+            val denoiseMs = (System.nanoTime() - started) / 1_000_000
+            val result: AsrResult = recognizer.transcribe(prepared)
+            ensureActive()
+            val verdict = HallucinationFilter.check(result.text, segment.durationMs)
+            if (verdict is HallucinationFilter.Verdict.Reject) {
+                SessionState.noteSkipped()
+                SessionState.setStage(Stage.Skipped(verdict.reason))
+                continue
+            }
+            offer(
+                Utterance(
+                    text = result.text,
+                    endedAtMs = segment.endedAtMs,
+                    asrMs = result.elapsedMs,
+                    segmentDurationMs = segment.durationMs,
+                    denoiseMs = denoiseMs,
+                    audio = if (tagger != null) segment.samples else null,
+                    speechSeconds = segment.durationMs / 1000f,
                 )
-            }
-            if (vadGate.isSpeaking() && SessionState.stage.value is Stage.Skipped) {
-                SessionState.setStage(Stage.Listening)
-            }
-        }
-    }
-
-    private suspend fun flushTail() {
-        val tail = when {
-            streaming != null -> runCatching { streaming?.finish() }.getOrNull()
-            else -> null
-        }
-        if (!tail.isNullOrBlank()) {
-            offer(Utterance(tail, System.currentTimeMillis(), 0, 0))
+            )
         }
     }
 
@@ -320,33 +336,27 @@ class Pipeline(
     }
 
     private fun offer(utterance: Utterance) {
-        if (utterance.text.isBlank()) return
-        if (pending.getAndSet(utterance) != null) {
-            SessionState.noteDropped()
-            SessionState.setStage(Stage.Skipped("не успеваю, фраза сброшена"))
-        }
-        signal.trySend(Unit)
+        if (utterance.text.isNotBlank()) pending.trySend(utterance)
     }
 
     private suspend fun consumeUtterances() {
         while (currentCoroutineContext().isActive) {
-            // Ожидание с таймаутом, а не просто receive: если обрывок фразы ждёт
-            // продолжения, а речь кончилась, продолжения не будет никогда, и без
-            // будильника обрывок молча пропал бы.
-            val woken = kotlinx.coroutines.withTimeoutOrNull(HOLD_MAX_MS) { signal.receive() }
-
-            // Слот вычитывается в обоих случаях, а не только по сигналу: отмена
-            // receive по таймауту может съесть сигнал, и тогда реплика пролежала бы
-            // в слоте до следующей.
-            while (true) {
-                val utterance = pending.getAndSet(null) ?: break
-                runCatching { translateAndShow(utterance) }
-                    .onFailure { Log.e(TAG, "Реплика не обработалась", it) }
+            val held = heldFragment.get()
+            val remaining = held?.let { HOLD_MAX_MS - (SystemClock.elapsedRealtime() - it.atMs) }
+            val utterance = when {
+                remaining == null -> pending.receive()
+                remaining <= 0L -> null
+                else -> kotlinx.coroutines.withTimeoutOrNull(remaining) { pending.receive() }
             }
-
-            if (woken == null) {
-                runCatching { flushHeld(force = false) }
-                    .onFailure { Log.e(TAG, "Обрывок не обработался", it) }
+            try {
+                if (utterance == null) flushHeld(force = false)
+                else translateAndShow(utterance)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                SessionState.noteSkipped()
+                SessionState.setStage(Stage.Skipped("ошибка перевода"))
+                Log.w(TAG, "Реплика не обработалась", e)
             }
         }
     }
@@ -385,7 +395,7 @@ class Pipeline(
                 flushHeld(force = true)
             }
 
-            val merged = mergeWithHeld(sourceText, speakerLabel, allowHold = !utterance.forced)
+            val merged = mergeWithHeld(sourceText, speakerLabel, utterance)
             if (merged == null) {
                 SessionState.setStage(Stage.Listening)
                 return
@@ -406,7 +416,7 @@ class Pipeline(
         punctuationMs: Long,
         speakerLabel: String?,
     ) {
-        val needsMt = settings.sourceLang.needsTranslation
+        val needsMt = needsTranslation
         if (needsMt) SessionState.setStage(Stage.Translating)
 
         // Переводим по предложениям и показываем каждое сразу, как готово: на
@@ -415,7 +425,8 @@ class Pipeline(
         var index = 0
         for (sentence in sentences) {
             val mt = translator?.translate(sentence)
-            val translated = mt?.text?.takeIf { it.isNotBlank() } ?: sentence
+            val result = mt?.text?.takeIf { it.isNotBlank() }
+            val translated = result ?: if (needsMt) "Без перевода · $sentence" else sentence
 
             val phrase = Phrase(
                 id = phraseId.incrementAndGet(),
@@ -424,6 +435,7 @@ class Pipeline(
                 translatedText = translated,
                 timings = Timings(
                     segmentDurationMs = utterance.segmentDurationMs,
+                    denoiseMs = if (index == 0) utterance.denoiseMs else 0,
                     asrMs = if (index == 0) utterance.asrMs else 0,
                     punctuationMs = if (index == 0) punctuationMs else 0,
                     mtMs = mt?.elapsedMs ?: 0,
@@ -434,7 +446,7 @@ class Pipeline(
 
             // Только ставим в очередь: ждать здесь нельзя, иначе перевод встанет
             // на время чтения, а вместе с ним перестанут обновляться субтитры.
-            speech?.enqueue(translated)
+            if (result != null || !needsMt) speech?.enqueue(translated)
             index++
         }
 
@@ -461,44 +473,35 @@ class Pipeline(
     private fun mergeWithHeld(
         text: String,
         speakerLabel: String?,
-        allowHold: Boolean,
+        utterance: Utterance,
     ): Merged? {
         val held = heldFragment.getAndSet(null)
         val combined = if (held == null) text.trim() else "${held.text} ${text.trim()}".trim()
-        val startedAtMs = held?.atMs ?: System.currentTimeMillis()
-        val waitedMs = System.currentTimeMillis() - startedAtMs
+        val startedAtMs = held?.atMs ?: SystemClock.elapsedRealtime()
+        val waitedMs = SystemClock.elapsedRealtime() - startedAtMs
 
         // Метка принадлежит началу фразы: продолжение могло прийти без метки.
         val label = held?.speaker ?: speakerLabel
 
         val last = combined.lastOrNull()
         val finished = last != null && last in SENTENCE_END
-        if (!allowHold ||
+        if (utterance.forced ||
             finished ||
             combined.length >= FRAGMENT_MAX_LEN ||
             waitedMs >= HOLD_MAX_MS
         ) {
             return Merged(combined, label)
         }
-        heldFragment.set(Held(combined, startedAtMs, label))
+        heldFragment.set(Held(combined, startedAtMs, label, utterance))
         return null
     }
 
     /** Переводит зависший обрывок, когда продолжение так и не пришло. */
     private suspend fun flushHeld(force: Boolean) {
         val held = heldFragment.get() ?: return
-        if (!force && System.currentTimeMillis() - held.atMs < HOLD_MAX_MS) return
+        if (!force && SystemClock.elapsedRealtime() - held.atMs < HOLD_MAX_MS) return
         if (!heldFragment.compareAndSet(held, null)) return
-        // Метка передаётся именованным аргументом: у обрывка звука уже нет, голос
-        // определён при его первом появлении.
-        val utterance = Utterance(
-            text = held.text,
-            endedAtMs = System.currentTimeMillis(),
-            asrMs = 0,
-            segmentDurationMs = 0,
-            speaker = held.speaker,
-        )
-        emit(held.text, utterance, 0, held.speaker)
+        emit(held.text, held.last, 0, held.speaker)
     }
 
     private suspend fun prepare(lang: SourceLang, profile: Profile) {
@@ -555,12 +558,13 @@ class Pipeline(
             )
         }
 
-        if (settings.denoise == DenoiseMode.GTCRN) {
+        if (profile.asrMode == AsrMode.OFFLINE && settings.denoise == DenoiseMode.GTCRN) {
             denoiser = runCatching {
                 val entry = store.resolve(listOf(ModelKeys.GTCRN))
                 store.ensure(entry, progress)
                 Denoiser(store.localPath(entry.first()))
-            }.onFailure { Log.w(TAG, "Денойз не поднялся", it) }.getOrNull()
+            }.onFailure { if (it is CancellationException) throw it
+                Log.w(TAG, "Денойз не поднялся", it) }.getOrNull()
         }
 
         // Пунктуация нужна только там, где её не даёт сам распознаватель: в
@@ -574,7 +578,8 @@ class Pipeline(
                 val entry = store.resolve(listOf(ModelKeys.PUNCT_MODEL))
                 store.ensure(entry, progress)
                 Punctuator(store.localPath(entry.first()))
-            }.onFailure { Log.w(TAG, "Пунктуация не поднялась", it) }.getOrNull()
+            }.onFailure { if (it is CancellationException) throw it
+                Log.w(TAG, "Пунктуация не поднялась", it) }.getOrNull()
         }
 
         // Различение голосов. Модель отдельная и необязательная: не поднялась —
@@ -590,14 +595,25 @@ class Pipeline(
                     modelPath = store.localPath(entry.first()),
                     numThreads = 1,
                 )
-            }.onFailure { Log.w(TAG, "Различение голосов не поднялось", it) }.getOrNull()
+            }.onFailure { if (it is CancellationException) throw it
+                Log.w(TAG, "Различение голосов не поднялось", it) }.getOrNull()
             if (tagger == null) recentAudio = null
         }
 
         translator = createTranslator(lang, store, progress)
         translator?.prepare(progress)
+        SessionState.setTranslatorName(
+            when (translator) {
+                is OpusMtTranslator -> "Opus-MT"
+                is MlKitTranslator -> if (settings.mtBackend == MtBackend.OPUS_MT) {
+                    "ML Kit (запасной, Opus-MT недоступен)"
+                } else "ML Kit"
+                else -> "Русские субтитры"
+            }
+        )
 
-        if (settings.tts) {
+        voiceRequested = settings.tts
+        if (voiceRequested) {
             speaker = createSpeaker(store, progress)
             if (speaker == null) Log.w(TAG, "Озвучка недоступна")
             SessionState.setVoiceEngine(speaker?.name ?: "не поднялась")
@@ -616,6 +632,7 @@ class Pipeline(
             val opus = runCatching {
                 OpusMtTranslator.create(lang, store, settings.beams, progress)
             }.onFailure {
+                if (it is CancellationException) throw it
                 Log.w(TAG, "Opus-MT не поднялся, откатываюсь на ML Kit", it)
             }.getOrNull()
             if (opus != null) return opus
@@ -651,12 +668,20 @@ class Pipeline(
                     dataDir = dataDir,
                 )
             }.onFailure {
+                if (it is CancellationException) throw it
                 Log.w(TAG, "Голос $modelId не поднялся, беру системный", it)
             }.getOrNull()
             if (piper != null) return PiperSpeaker(piper)
         }
         val system = RussianTts(context)
-        return if (system.init()) SystemSpeaker(system) else null
+        try {
+            if (system.init()) return SystemSpeaker(system)
+        } catch (e: Throwable) {
+            system.release()
+            throw e
+        }
+        system.release()
+        return null
     }
 
     fun release() {
@@ -679,7 +704,7 @@ class Pipeline(
         speech = null
         tagger = null
         recentAudio = null
-        pending.set(null)
+        pending.cancel()
         heldFragment.set(null)
     }
 

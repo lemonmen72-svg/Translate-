@@ -1,8 +1,10 @@
 package ru.translate.overlay.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -20,6 +22,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
@@ -34,6 +38,9 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -44,6 +51,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import ru.translate.overlay.BuildConfig
 import ru.translate.overlay.core.AsrMode
 import ru.translate.overlay.core.ChunkSize
@@ -77,7 +88,11 @@ class MainActivity : ComponentActivity() {
 private fun MainScreen(modifier: Modifier = Modifier) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val settings = remember { Settings(context) }
-    val store = remember { ModelStore(context) }
+    val store = remember { ModelStore(context.applicationContext) }
+    val screenScope = rememberCoroutineScope()
+    var deleting by remember { mutableStateOf(false) }
+    var diskUsage by remember { mutableStateOf<Long?>(null) }
+    var syncCaptions by remember { mutableStateOf(settings.syncCaptions) }
 
     // Настройки читаются синхронно, поэтому держим их копию в состоянии Compose.
     var sourceLang by remember { mutableStateOf(settings.sourceLang) }
@@ -111,20 +126,90 @@ private fun MainScreen(modifier: Modifier = Modifier) {
     val speakerCount by SessionState.speakerCount.collectAsState()
 
     val running = stage !is Stage.Idle && stage !is Stage.Error
+    var requesting by rememberSaveable { mutableStateOf(false) }
+    var audioDenied by rememberSaveable { mutableStateOf(false) }
+    var askedNotifications by rememberSaveable { mutableStateOf(false) }
 
-    // Порядок обязателен: сначала согласие на захват, только потом сервис.
+    LaunchedEffect(running, stage is Stage.Loading, deleting) {
+        if (!deleting) diskUsage = withContext(Dispatchers.IO) { store.usedBytes() }
+    }
+
+    fun failStart(message: String) {
+        requesting = false
+        SessionState.setStage(Stage.Error(message))
+    }
+
+    fun requestStep(action: () -> Unit) {
+        try {
+            action()
+        } catch (e: Exception) {
+            failStart(e.message ?: "Не удалось открыть системный диалог")
+        }
+    }
+
+    // Каждый следующий диалог запускается из результата предыдущего.
     val captureLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        requesting = false
         val data = result.data
-        if (result.resultCode != 0 && data != null) {
-            TranslateService.start(context, result.resultCode, data)
+        when {
+            result.resultCode != Activity.RESULT_OK || data == null ->
+                failStart("Захват отменён. Чтобы начать перевод, подтвердите захват звука.")
+            !hasAudioPermission(context) -> {
+                audioDenied = true
+                failStart("Нет разрешения на захват звука")
+            }
+            !canDrawOverlays(context) -> failStart("Разрешите показ поверх других приложений")
+            else -> requestStep {
+                SessionState.setStage(Stage.Loading)
+                TranslateService.start(context, result.resultCode, data)
+            }
         }
+    }
+
+    fun requestProjection() = requestStep {
+        val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE)
+            as MediaProjectionManager
+        captureLauncher.launch(manager.createScreenCaptureIntent())
     }
 
     val notificationLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { }
+    ) {
+        // Отказ в уведомлениях не препятствует работе с субтитрами.
+        requestProjection()
+    }
+
+    fun requestNotifications() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !askedNotifications &&
+            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            askedNotifications = true
+            requestStep { notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
+        } else requestProjection()
+    }
+
+    val overlayLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        if (canDrawOverlays(context)) requestNotifications()
+        else failStart("Для субтитров включите «Поверх других приложений» и повторите запуск.")
+    }
+
+    fun requestOverlay() {
+        if (canDrawOverlays(context)) requestNotifications()
+        else requestStep { overlayLauncher.launch(overlayPermissionIntent(context)) }
+    }
+
+    val audioLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        audioDenied = !granted
+        if (granted) requestOverlay()
+        else failStart("Android требует разрешение на микрофон для захвата звука приложений.")
+    }
 
     LazyColumn(
         modifier = modifier
@@ -149,10 +234,14 @@ private fun MainScreen(modifier: Modifier = Modifier) {
             )
             Text(
                 stage.label,
-                color = MaterialTheme.colorScheme.primary,
+                color = if (stage is Stage.Error) MaterialTheme.colorScheme.error
+                    else MaterialTheme.colorScheme.primary,
             )
             if (loadText.isNotEmpty() && stage is Stage.Loading) {
                 Text("$loadText — $loadPercent%", fontSize = 12.sp)
+            }
+            if (stage !is Stage.Loading && stage !is Stage.Stopping) {
+                Diagnostics(running)
             }
             if (partial.isNotBlank()) {
                 Text("Слышу: $partial", fontSize = 12.sp)
@@ -175,34 +264,79 @@ private fun MainScreen(modifier: Modifier = Modifier) {
         }
 
         item {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    enabled = !running,
-                    onClick = {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        }
-                        if (!canDrawOverlays(context)) {
-                            context.startActivity(overlayPermissionIntent(context))
-                            return@Button
-                        }
-                        val manager = context.getSystemService(
-                            Context.MEDIA_PROJECTION_SERVICE
-                        ) as MediaProjectionManager
-                        captureLauncher.launch(manager.createScreenCaptureIntent())
-                    },
-                ) { Text("Запустить сессию") }
-
+            if (running) {
                 OutlinedButton(
-                    enabled = running,
+                    enabled = stage !is Stage.Stopping,
                     onClick = { TranslateService.stop(context) },
+                    modifier = Modifier.fillMaxWidth(),
                 ) { Text("Остановить") }
+            } else {
+                Button(
+                    enabled = !requesting && !deleting,
+                    onClick = {
+                        requesting = true
+                        audioDenied = false
+                        if (hasAudioPermission(context)) requestOverlay()
+                        else requestStep { audioLauncher.launch(Manifest.permission.RECORD_AUDIO) }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(if (requesting) "Ожидаю разрешения…" else "Запустить сессию") }
+
+                if (!hasAudioPermission(context)) {
+                    Text(
+                        "Android запросит доступ к микрофону. Переводчик слушает только " +
+                            "звук приложений, без записи с микрофона.",
+                        fontSize = 12.sp,
+                    )
+                    if (audioDenied) {
+                        OutlinedButton(onClick = {
+                            requestStep {
+                                context.startActivity(
+                                    Intent(
+                                        AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        Uri.parse("package:${context.packageName}"),
+                                    )
+                                )
+                            }
+                        }) { Text("Открыть настройки разрешений") }
+                    }
+                }
+                if (!canDrawOverlays(context)) {
+                    Text(
+                        "Для субтитров разрешите показ поверх других приложений.",
+                        fontSize = 12.sp,
+                    )
+                }
             }
-            if (!canDrawOverlays(context)) {
+        }
+
+        item {
+            SectionTitle("Режим перевода")
+            ChipRow(
+                options = listOf(false, true),
+                selected = tts,
+                label = { if (it) "С озвучкой" else "Только субтитры" },
+                onSelect = {
+                    tts = it
+                    settings.tts = it
+                    SessionState.notifySpeechSettingsChanged()
+                },
+            )
+            if (running) {
                 Text(
-                    "Нужно разрешение «Поверх других приложений» — кнопка откроет настройки.",
+                    "Звук можно выключить сразу. Для загрузки голоса запустите новую сессию.",
                     fontSize = 12.sp,
                 )
+            }
+            CheckRow(
+                "В такт видео",
+                syncCaptions,
+                "Запоздавшие субтитры остаются в истории. Отключите, чтобы видеть все " +
+                    "готовые фразы по очереди, даже если они отстают от видео.",
+            ) {
+                syncCaptions = it
+                settings.syncCaptions = it
+                SessionState.notifyOverlaySettingsChanged()
             }
         }
 
@@ -211,7 +345,8 @@ private fun MainScreen(modifier: Modifier = Modifier) {
         item {
             SectionTitle("Исходный язык")
             Text(
-                "Автоопределения нет: язык выбирается заранее, это убирает один шаг из пайплайна.",
+                if (running) "Изменения языка, профиля и моделей вступят в силу со следующей сессии."
+                else "Выберите язык речи в видео. Перевод всегда на русский.",
                 fontSize = 12.sp,
             )
             ChipRow(
@@ -257,7 +392,9 @@ private fun MainScreen(modifier: Modifier = Modifier) {
             )
         }
 
-        if (profile.asrMode == AsrMode.STREAMING) {
+        if (profile.asrMode == AsrMode.STREAMING &&
+            (sourceLang == SourceLang.EN || sourceLang == SourceLang.ZH)
+        ) {
             item {
                 SectionTitle("Задержка против точности распознавания")
                 ChipRow(
@@ -267,18 +404,12 @@ private fun MainScreen(modifier: Modifier = Modifier) {
                     onSelect = { chunkSize = it; settings.chunkSize = it },
                 )
                 Text(chunkSize.subtitle, fontSize = 12.sp)
-                Text(
-                    "Ошибку распознавания перевод уже не исправит, поэтому " +
-                        "точность важнее лишней секунды — особенно когда озвучка " +
-                        "и так отстаёт.",
-                    fontSize = 11.sp,
-                )
             }
         }
 
         if (sourceLang != SourceLang.RU) {
             item {
-                SectionTitle("Бэкенд перевода")
+                SectionTitle("Модель перевода")
                 ChipRow(
                     options = MtBackend.entries,
                     selected = mtBackend,
@@ -288,8 +419,7 @@ private fun MainScreen(modifier: Modifier = Modifier) {
                 Text(mtBackend.subtitle, fontSize = 12.sp)
                 if (mtBackend == MtBackend.OPUS_MT) {
                     Text(
-                        "Ширина beam search: $beams. " +
-                            "Модель обучалась с 4; меньше — быстрее, но грубее.",
+                        "Число вариантов перевода: $beams. Чем меньше, тем быстрее перевод.",
                         fontSize = 12.sp,
                     )
                     Slider(
@@ -343,6 +473,7 @@ private fun MainScreen(modifier: Modifier = Modifier) {
 
         item {
             SectionTitle("Дополнительно")
+            if (running) Text("Настройки моделей и голоса — со следующей сессии.", fontSize = 12.sp)
             CheckRow(
                 "Различать голоса",
                 speakerLabels,
@@ -354,34 +485,27 @@ private fun MainScreen(modifier: Modifier = Modifier) {
             CheckRow(
                 "Склеивать обрывки фраз",
                 mergeFragments,
-                "Обрывок без подлежащего переводится с потерей рода. Склейка это " +
-                    "лечит, ожидание продолжения ограничено 1,2 с.",
+                "Ждать продолжение до 1,2 с, чтобы сохранить смысл фразы.",
             ) { mergeFragments = it; settings.mergeFragments = it }
 
-            CheckRow(
-                "Шумоподавление GTCRN",
-                denoise == DenoiseMode.GTCRN,
-                "Эксперимент. На музыкальном фоне может как помочь, так и ухудшить — " +
-                    "сравните на своём контенте.",
-            ) {
-                denoise = if (it) DenoiseMode.GTCRN else DenoiseMode.OFF
-                settings.denoise = denoise
-            }
-
-            if (sourceLang.supportsPunctuationModel) {
+            if (profile.asrMode == AsrMode.OFFLINE) {
                 CheckRow(
-                    "Восстановление пунктуации",
-                    punctuation,
-                    "Нужно, только если Whisper не ставит знаки сам. Модель ~65 МБ.",
-                ) { punctuation = it; settings.punctuation = it }
-            }
+                    "Шумоподавление GTCRN",
+                    denoise == DenoiseMode.GTCRN,
+                    "Может помочь на фоне равномерного шума.",
+                ) {
+                    denoise = if (it) DenoiseMode.GTCRN else DenoiseMode.OFF
+                    settings.denoise = denoise
+                }
 
-            CheckRow(
-                "Озвучивать перевод",
-                tts,
-                "Голос проигрывается как звук ассистента, поэтому в собственный " +
-                    "захват не попадает и распознавание не прерывается.",
-            ) { tts = it; settings.tts = it }
+                if (sourceLang.supportsPunctuationModel) {
+                    CheckRow(
+                        "Восстановление пунктуации",
+                        punctuation,
+                        "Дополнительная модель для Whisper, около 65 МБ.",
+                    ) { punctuation = it; settings.punctuation = it }
+                }
+            }
 
             if (tts) {
                 Text("Голос", fontSize = 13.sp)
@@ -407,10 +531,7 @@ private fun MainScreen(modifier: Modifier = Modifier) {
 
                 Text("Глубина очереди озвучки: $speechQueueDepth фраз", fontSize = 12.sp)
                 Text(
-                    "Озвучка не может успевать за видео: русский длиннее " +
-                        "английского, и фразу нельзя прочитать раньше, чем она " +
-                        "произнесена. Поэтому фразы читаются подряд с отставанием. " +
-                        "Больше очередь — меньше пропусков, но сильнее отставание.",
+                    "Чем больше очередь, тем меньше пропусков и сильнее отставание.",
                     fontSize = 11.sp,
                 )
                 Slider(
@@ -440,12 +561,25 @@ private fun MainScreen(modifier: Modifier = Modifier) {
         item {
             SectionTitle("Модели")
             Text(
-                "Занято на диске: ${store.usedBytes() / 1_000_000} МБ",
+                diskUsage?.let { "Занято на диске: ${it / 1_000_000} МБ" } ?: "Подсчёт размера…",
                 fontSize = 12.sp,
             )
             OutlinedButton(
-                enabled = !running,
-                onClick = { store.deleteAll() },
+                enabled = !running && !requesting && !deleting,
+                onClick = {
+                    deleting = true
+                    screenScope.launch {
+                        try {
+                            withContext(Dispatchers.IO) { store.deleteAll() }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            failStart("Не удалось удалить модели")
+                        } finally {
+                            deleting = false
+                        }
+                    }
+                },
             ) { Text("Удалить скачанные модели") }
         }
 
@@ -481,6 +615,37 @@ private fun MainScreen(modifier: Modifier = Modifier) {
 }
 
 @Composable
+private fun Diagnostics(running: Boolean) {
+    val level by SessionState.audioLevel.collectAsState()
+    val lostMs by SessionState.audioLostMs.collectAsState()
+    val lagMs by SessionState.captionLagMs.collectAsState()
+    val late by SessionState.lateCaptions.collectAsState()
+    val translator by SessionState.translatorName.collectAsState()
+    val silent by SessionState.noSignal.collectAsState()
+
+    if (running || lagMs > 0) {
+        Text(
+            listOfNotNull(
+                if (running) "Уровень звука $level%" else "Последняя сессия",
+                translator.takeIf { it.isNotBlank() },
+                if (lagMs > 0) "Задержка субтитров $lagMs мс" else null,
+            ).joinToString(" · "),
+            fontSize = 12.sp,
+        )
+    }
+    if (running && silent) {
+        Text(
+            "Звук не поступает. Проверьте воспроизведение. Некоторые приложения " +
+                "запрещают захват звука.",
+            color = MaterialTheme.colorScheme.error,
+            fontSize = 12.sp,
+        )
+    }
+    if (lostMs > 0) Text("Потери звука за сессию: $lostMs мс", fontSize = 12.sp)
+    if (late > 0) Text("Запоздавших фраз в истории: $late", fontSize = 12.sp)
+}
+
+@Composable
 private fun SectionTitle(text: String) {
     Text(text, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
 }
@@ -492,7 +657,10 @@ private fun <T> ChipRow(
     label: (T) -> String,
     onSelect: (T) -> Unit,
 ) {
-    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+    Row(
+        modifier = Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
         options.forEach { option ->
             FilterChip(
                 selected = option == selected,
@@ -518,6 +686,9 @@ private fun CheckRow(
         }
     }
 }
+
+private fun hasAudioPermission(context: Context): Boolean =
+    context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
 private fun canDrawOverlays(context: Context): Boolean =
     AndroidSettings.canDrawOverlays(context)

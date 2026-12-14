@@ -1,13 +1,16 @@
 package ru.translate.overlay.models
 
 import android.content.Context
-import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.zip.ZipInputStream
 
@@ -23,9 +26,14 @@ import java.util.zip.ZipInputStream
  * bzip2 из коробки — распаковка вынесена в CI, чтобы не тащить на устройство
  * ещё одну библиотеку.
  */
-class ModelStore(context: Context) {
+class ModelStore internal constructor(private val root: File) {
 
-    private val root = File(context.filesDir, "models").apply { mkdirs() }
+    constructor(context: Context) : this(File(context.filesDir, "models"))
+
+    init {
+        root.mkdirs()
+    }
+
     private val manifestFile = File(root, "manifest.json")
 
     /** Описание одного файла модели из манифеста. */
@@ -41,78 +49,118 @@ class ModelStore(context: Context) {
         return f.isFile && f.length() == entry.size
     }
 
-    /**
-     * Читает манифест: сначала из кеша, при отсутствии — по сети.
-     * Манифест маленький, поэтому кешируем его навсегда и обновляем только
-     * если запрошенного ключа в нём нет.
-     */
-    private suspend fun manifest(refresh: Boolean = false): Map<String, Entry> =
-        withContext(Dispatchers.IO) {
-            if (refresh || !manifestFile.isFile) {
-                runCatching { download(MANIFEST_URL, manifestFile) }
-                    .onFailure { Log.w(TAG, "Манифест моделей не скачался", it) }
-            }
-            if (!manifestFile.isFile) return@withContext emptyMap()
-            parseManifest(manifestFile.readText())
-        }
+    private fun cachedManifest(): Map<String, Entry> {
+        if (!manifestFile.isFile) return emptyMap()
+        return runCatching { parseManifest(manifestFile.readText()) }.getOrDefault(emptyMap())
+    }
+
+    private suspend fun refreshManifest(): Map<String, Entry> {
+        var entries = emptyMap<String, Entry>()
+        download(MANIFEST_URL, manifestFile, validate = { part ->
+            entries = parseManifest(part.readText())
+        })
+        return entries
+    }
 
     private fun parseManifest(text: String): Map<String, Entry> {
-        val json = JSONObject(text)
-        val files = json.optJSONObject("files") ?: return emptyMap()
+        val files = JSONObject(text).getJSONObject("files")
         val result = LinkedHashMap<String, Entry>()
         for (key in files.keys()) {
             val obj = files.getJSONObject(key)
-            result[key] = Entry(
+            val entry = Entry(
                 key = key,
                 file = obj.getString("file"),
                 size = obj.getLong("size"),
-                sha256 = obj.optString("sha256", ""),
+                sha256 = obj.getString("sha256"),
             )
+            require(FILE_NAME.matches(entry.file) && entry.file != manifestFile.name &&
+                entry.size > 0 && SHA.matches(entry.sha256)
+            ) { "Некорректная запись в манифесте моделей: $key" }
+            result[key] = entry
         }
+        require(result.isNotEmpty()) { "Пустой манифест моделей" }
         return result
     }
 
-    suspend fun resolve(keys: List<String>): List<Entry> {
-        var map = manifest()
-        if (keys.any { it !in map }) map = manifest(refresh = true)
-        return keys.map { map[it] ?: throw MissingModelException(it) }
+    suspend fun resolve(keys: List<String>): List<Entry> =
+        resolveFirstAvailable(listOf(keys)).second
+
+    /** Сначала пробуем все цепочки локально. Отсутствие прямого zh→ru штатно. */
+    internal suspend fun resolveFirstAvailable(
+        candidates: List<List<String>>,
+    ): Pair<Int, List<Entry>> = withContext(Dispatchers.IO) {
+        require(candidates.isNotEmpty())
+        choose(candidates, cachedManifest())?.let { return@withContext it }
+        val updated = refreshManifest()
+        choose(candidates, updated) ?: throw MissingModelException(candidates.last().first { it !in updated })
     }
 
-    /**
-     * Догружает отсутствующие файлы. [onProgress] получает человекочитаемое
-     * описание и процент 0..100 по всему набору.
-     */
+    internal fun choose(
+        candidates: List<List<String>>,
+        map: Map<String, Entry>,
+    ): Pair<Int, List<Entry>>? {
+        var first: Pair<Int, List<Entry>>? = null
+        for ((index, keys) in candidates.withIndex()) {
+            if (keys.any { it !in map }) continue
+            val entries = keys.map { map.getValue(it) }
+            if (entries.all(::isDownloaded)) return index to entries
+            if (first == null) first = index to entries
+        }
+        return first
+    }
+
+    /** Проверяем и скачанные ранее файлы. Совпадения размера недостаточно. */
     suspend fun ensure(
         entries: List<Entry>,
         onProgress: (String, Int) -> Unit = { _, _ -> },
     ) = withContext(Dispatchers.IO) {
-        val missing = entries.filterNot { isDownloaded(it) }
-        if (missing.isEmpty()) return@withContext
+        try {
+            ensureEntries(entries, onProgress)
+        } catch (error: InvalidModel) {
+            // Под теми же именами могли выпустить новые модели. Обновляем весь
+            // комплект, чтобы новые веса не работали со старым словарём.
+            val latest = refreshManifest()
+            val updated = entries.map { old ->
+                val entry = latest[old.key] ?: throw MissingModelException(old.key)
+                check(entry.file == old.file) { "Каталог моделей изменился. Повторите запуск" }
+                entry
+            }
+            if (updated == entries) throw error
+            ensureEntries(updated, onProgress)
+        }
+    }
+
+    private suspend fun ensureEntries(
+        entries: List<Entry>,
+        onProgress: (String, Int) -> Unit,
+    ) {
+        val missing = entries.filterNot { entry ->
+            isDownloaded(entry) && sha256(File(root, entry.file)).equals(entry.sha256, true)
+        }
+        if (missing.isEmpty()) return
         val totalBytes = missing.sumOf { it.size }.coerceAtLeast(1)
         var done = 0L
         for (entry in missing) {
             val target = File(root, entry.file)
-            target.parentFile?.mkdirs()
-            val url = DOWNLOAD_BASE + entry.file
-            val mb = entry.size / 1_000_000
-            onProgress("${entry.file} (${mb} МБ)", (done * 100 / totalBytes).toInt())
-            download(url, target) { bytes ->
-                onProgress(
-                    "${entry.file} (${mb} МБ)",
-                    ((done + bytes) * 100 / totalBytes).toInt(),
-                )
-            }
-            if (entry.sha256.isNotEmpty()) {
-                val actual = sha256(target)
-                if (!actual.equals(entry.sha256, ignoreCase = true)) {
-                    target.delete()
-                    error("Контрольная сумма ${entry.file} не совпала")
+            val label = "${entry.file} (${entry.size / 1_000_000} МБ)"
+            var lastPercent = (done * 100 / totalBytes).toInt()
+            onProgress(label, lastPercent)
+            download(DOWNLOAD_BASE + entry.file, target, validate = { part ->
+                if (part.length() != entry.size || !sha256(part).equals(entry.sha256, true)) {
+                    throw InvalidModel(entry.file)
                 }
+            }) { bytes ->
+                val percent = ((done + bytes) * 100 / totalBytes).toInt().coerceIn(0, 99)
+                if (lastPercent != percent) onProgress(label, percent)
+                lastPercent = percent
             }
             done += entry.size
         }
         onProgress("Готово", 100)
     }
+
+    private class InvalidModel(name: String) :
+        IllegalStateException("Размер или контрольная сумма $name не совпали")
 
     /**
      * Распаковывает ZIP в подкаталог и возвращает путь к нему.
@@ -130,10 +178,10 @@ class ModelStore(context: Context) {
     ): String = withContext(Dispatchers.IO) {
         val target = File(root, dirName)
         val marker = File(target, ".unpacked")
-        if (marker.isFile) return@withContext target.absolutePath
-
         val archive = File(root, entry.file)
         require(archive.isFile) { "Архив ${entry.file} не скачан" }
+        val archiveHash = sha256(archive)
+        if (marker.isFile && marker.readText() == archiveHash) return@withContext unpackedPath(target)
 
         onProgress("Распаковка $dirName", 0)
         target.deleteRecursively()
@@ -141,10 +189,11 @@ class ModelStore(context: Context) {
 
         ZipInputStream(archive.inputStream().buffered()).use { zip ->
             while (true) {
+                currentCoroutineContext().ensureActive()
                 val item = zip.nextEntry ?: break
                 // Защита от выхода за пределы каталога через «..» в имени.
                 val out = File(target, item.name).canonicalFile
-                if (!out.path.startsWith(target.canonicalFile.path)) {
+                if (!out.path.startsWith(target.canonicalFile.path + File.separator)) {
                     zip.closeEntry()
                     continue
                 }
@@ -157,14 +206,18 @@ class ModelStore(context: Context) {
                 zip.closeEntry()
             }
         }
-        marker.writeText("ok")
+        marker.writeText(archiveHash)
         onProgress("Распаковка $dirName", 100)
 
+        unpackedPath(target)
+    }
+
+    private fun unpackedPath(target: File): String {
         // Часть архивов кладёт всё в один корневой каталог — тогда нужный путь
         // на уровень глубже.
         val children = target.listFiles()?.filter { it.name != ".unpacked" } ?: emptyList()
         val single = children.singleOrNull()
-        if (single != null && single.isDirectory) {
+        return if (single != null && single.isDirectory) {
             single.absolutePath
         } else {
             target.absolutePath
@@ -180,60 +233,70 @@ class ModelStore(context: Context) {
     fun usedBytes(): Long =
         root.walkTopDown().filter { it.isFile }.sumOf { it.length() }
 
-    private fun download(
+    /** Проверенный временный файл заменяет старый за одну операцию. */
+    private suspend fun download(
         url: String,
         target: File,
+        validate: suspend (File) -> Unit,
         onBytes: (Long) -> Unit = {},
     ) {
-        val part = File(target.parentFile, target.name + ".part")
-        var current = URL(url)
-        var redirects = 0
-        while (true) {
-            val conn = (current.openConnection() as HttpURLConnection).apply {
-                connectTimeout = 30_000
-                readTimeout = 120_000
-                instanceFollowRedirects = false
-                setRequestProperty("Accept", "*/*")
-            }
-            val code = conn.responseCode
-            if (code in 300..399) {
-                val location = conn.getHeaderField("Location")
-                conn.disconnect()
-                if (location == null || ++redirects > 5) {
-                    error("Слишком много перенаправлений при загрузке $url")
+        val part = File.createTempFile("download-", ".part", root)
+        try {
+            var current = URL(url)
+            var redirects = 0
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                require(current.protocol == "https") { "Ожидается HTTPS" }
+                val conn = (current.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 12_000
+                    readTimeout = 15_000
+                    instanceFollowRedirects = false
                 }
-                current = URL(current, location)
-                continue
-            }
-            if (code != HttpURLConnection.HTTP_OK) {
-                conn.disconnect()
-                error("HTTP $code при загрузке $url")
-            }
-            conn.inputStream.use { input ->
-                part.outputStream().use { output ->
-                    val buffer = ByteArray(64 * 1024)
-                    var written = 0L
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        output.write(buffer, 0, read)
-                        written += read
-                        onBytes(written)
+                try {
+                    val code = conn.responseCode
+                    if (code in 300..399) {
+                        val location = conn.getHeaderField("Location")
+                        check(location != null && ++redirects <= 5) { "Ошибка перенаправления для $url" }
+                        current = URL(current, location)
+                        continue
                     }
+                    check(code == HttpURLConnection.HTTP_OK) { "HTTP $code при загрузке $url" }
+                    conn.inputStream.use { input ->
+                        part.outputStream().use { output ->
+                            val buffer = ByteArray(64 * 1024)
+                            var written = 0L
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                output.write(buffer, 0, read)
+                                written += read
+                                onBytes(written)
+                            }
+                        }
+                    }
+                    break
+                } finally {
+                    conn.disconnect()
                 }
             }
-            conn.disconnect()
-            break
+            validate(part)
+            currentCoroutineContext().ensureActive()
+            Files.move(
+                part.toPath(), target.toPath(),
+                StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING,
+            )
+        } finally {
+            part.delete()
         }
-        if (target.exists()) target.delete()
-        if (!part.renameTo(target)) error("Не удалось переименовать ${part.name}")
     }
 
-    private fun sha256(file: File): String {
+    private suspend fun sha256(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
         file.inputStream().use { input ->
             val buffer = ByteArray(64 * 1024)
             while (true) {
+                currentCoroutineContext().ensureActive()
                 val read = input.read(buffer)
                 if (read < 0) break
                 digest.update(buffer, 0, read)
@@ -243,7 +306,8 @@ class ModelStore(context: Context) {
     }
 
     companion object {
-        private const val TAG = "ModelStore"
+        private val FILE_NAME = Regex("[a-zA-Z0-9_-][a-zA-Z0-9._-]*")
+        private val SHA = Regex("[a-fA-F0-9]{64}")
 
         /** Релиз моделей в этом же репозитории. */
         const val RELEASE_TAG = "models-v1"

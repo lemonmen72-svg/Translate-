@@ -1,110 +1,101 @@
 package ru.translate.overlay.core
 
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import ru.translate.overlay.tts.Speaker
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Очередь озвучки.
- *
- * Это ответ на «звука нет совсем». Раньше озвучка вызывалась прямо из
- * потребителя переводов, и каждая новая реплика обрывала предыдущую: в потоковом
- * режиме реплики приходят каждые 1–3 секунды, а чтение одного предложения
- * занимает 3–5, поэтому ни одна фраза не успевала прозвучать. Заодно вызов
- * блокировал потребителя, и на время озвучки перестали обновляться даже субтитры.
- *
- * Здесь озвучка живёт в своей корутине и читает фразы подряд, не обрывая начатое.
- * Отставание от видео при этом накапливается — это неизбежно и ровно то, что
- * просил пользователь: пусть звук идёт с задержкой, но идёт.
- *
- * Отставание ограничено двумя механизмами:
- *  * **ускорение речи** — когда в очереди копится, скорость чтения растёт,
- *    но только до [MAX_SPEED], дальше речь становится неразборчивой;
- *  * **сброс самых старых** — если и ускорение не помогает, старые непрочитанные
- *    фразы отбрасываются. Обрывать уже читаемую фразу нельзя: обрубок на середине
- *    хуже, чем пропуск целой фразы.
+ * Озвучка по одной фразе. Канал только будит читателя. Сама очередь и её
+ * размер меняются под одним замком, в том числе при вытеснении старых фраз.
  */
 class SpeechQueue(
     private val speaker: Speaker,
     private val baseSpeed: Float,
-    private val maxPending: Int,
+    maxPending: Int,
 ) {
+    private val capacity = maxPending.coerceAtLeast(1)
+    private val queue = ArrayDeque<String>()
+    private val signal = Channel<Unit>(Channel.CONFLATED)
+    private var worker: Job? = null
+    private var current: Job? = null
+    private var enabled = true
+    private var closed = false
 
-    /**
-     * Канал с вытеснением самых старых.
-     *
-     * Вытесняются только фразы, до которых чтение ещё не дошло: та, что читается
-     * сейчас, живёт в корутине озвучки и каналом не затрагивается.
-     */
-    private val queue = Channel<String>(
-        capacity = maxPending.coerceAtLeast(1),
-        onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST,
-    )
-
-    /** Сколько фраз ждёт очереди. Приблизительно: канал точного счётчика не даёт. */
-    private val queued = AtomicInteger(0)
-
-    private var job: Job? = null
-
+    @Synchronized
     fun start(scope: CoroutineScope) {
-        if (job != null) return
-        job = scope.launch(Dispatchers.IO) {
-            for (text in queue) {
-                val waiting = queued.decrementAndGet().coerceAtLeast(0)
-                SessionState.setSpeechLag(waiting)
-                val speed = speedFor(waiting)
-                runCatching { speaker.speakAndWait(text, speed) }
-                    .onFailure { Log.w(TAG, "Фраза не озвучилась", it) }
-                SessionState.setSpeechLag(queued.get())
+        if (worker != null || closed) return
+        worker = scope.launch(Dispatchers.IO) {
+            for (event in signal) {
+                while (true) {
+                    val phrase = next(this) ?: break
+                    phrase.join()
+                }
             }
         }
     }
 
-    /**
-     * Скорость чтения по глубине очереди.
-     *
-     * Одна ожидающая фраза — читаем как обычно. Дальше ускоряемся линейно, чтобы
-     * догнать, но не выше [MAX_SPEED]: быстрее речь перестаёт восприниматься.
-     */
-    private fun speedFor(waiting: Int): Float {
-        if (waiting <= 1) return baseSpeed
-        val boost = 1f + (waiting - 1) * SPEED_STEP
-        return (baseSpeed * boost).coerceAtMost(MAX_SPEED)
+    /** Запуск после выхода из замка. Отмена между next и join отменяет и фразу. */
+    @Synchronized
+    private fun next(scope: CoroutineScope): Job? {
+        current = null
+        if (!enabled || closed || queue.isEmpty()) return null
+        val text = queue.removeFirst()
+        val waiting = queue.size
+        SessionState.setSpeechLag(waiting)
+        val speed = if (waiting <= 1) baseSpeed
+            else (baseSpeed * (1f + (waiting - 1) * 0.12f)).coerceAtMost(1.6f)
+        return scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                speaker.speakAndWait(text, speed)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("SpeechQueue", "Фраза не озвучилась", e)
+            }
+        }.also { current = it }
     }
 
-    /** Ставит фразу в очередь. Никогда не блокирует и не обрывает начатое. */
+    @Synchronized
     fun enqueue(text: String) {
-        if (text.isBlank()) return
-        val result = queue.trySend(text)
-        if (result.isSuccess) {
-            SessionState.setSpeechLag(queued.incrementAndGet())
-        } else {
-            // Канал закрыт — сессия останавливается, это не ошибка.
-            Log.d(TAG, "Очередь закрыта, фраза отброшена")
+        if (!enabled || closed || text.isBlank()) return
+        if (queue.size == capacity) queue.removeFirst()
+        queue.addLast(text)
+        SessionState.setSpeechLag(queue.size)
+        signal.trySend(Unit)
+    }
+
+    @Synchronized
+    fun setEnabled(enabled: Boolean) {
+        if (closed || this.enabled == enabled) return
+        this.enabled = enabled
+        if (!enabled) {
+            queue.clear()
+            SessionState.setSpeechLag(0)
+            current?.cancel()
+            speaker.stop()
         }
     }
 
+    @Synchronized
     fun stop() {
-        queue.close()
-        job?.cancel()
-        job = null
-        queued.set(0)
-        SessionState.setSpeechLag(0)
-        speaker.stop()
+        if (closed) return
+        setEnabled(false)
+        closed = true
+        signal.close()
+        worker?.cancel()
     }
 
-    private companion object {
-        const val TAG = "SpeechQueue"
-
-        /** На сколько ускоряться за каждую фразу в очереди сверх первой. */
-        const val SPEED_STEP = 0.12f
-
-        /** Выше этого речь становится неразборчивой. */
-        const val MAX_SPEED = 1.6f
+    /** Отмена не прерывает синхронный вызов Piper. До join освобождать голос нельзя. */
+    suspend fun stopAndJoin() {
+        stop()
+        withContext(NonCancellable) { worker?.join() }
     }
 }

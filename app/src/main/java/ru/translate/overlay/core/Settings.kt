@@ -73,15 +73,13 @@ class Settings(context: Context) {
         get() = prefs.getBoolean(KEY_PUNCT, false)
         set(value) = prefs.edit().putBoolean(KEY_PUNCT, value).apply()
 
-    /**
-     * Озвучка перевода. Включена по умолчанию.
-     *
-     * Раньше была выключена из-за петли обратной связи — приложение слышало свой
-     * же голос. Петля закрыта: озвучка идёт с usage ASSISTANT, которого нет в
-     * списке захватываемых, поэтому прятать функцию за галочкой больше незачем.
-     */
+    /** Первоначально показываем только субтитры. Старый выбор пользователя сохраняется. */
+    var syncCaptions: Boolean
+        get() = prefs.getBoolean("sync_captions", true)
+        set(value) = prefs.edit().putBoolean("sync_captions", value).apply()
+
     var tts: Boolean
-        get() = prefs.getBoolean(KEY_TTS, true)
+        get() = prefs.getBoolean(KEY_TTS, false)
         set(value) = prefs.edit().putBoolean(KEY_TTS, value).apply()
 
     /** Базовая скорость чтения. Очередь поднимает её, когда отстаёт. */

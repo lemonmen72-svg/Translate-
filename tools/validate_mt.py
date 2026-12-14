@@ -103,12 +103,16 @@ def decode_pieces(pieces: list[str]) -> str:
 # Тот же beam search, что в Seq2SeqOnnx.kt
 # --------------------------------------------------------------------------
 
-def log_softmax_topk(row, k: int) -> list[tuple[int, float]]:
+def log_softmax_topk(row, k: int, pad_id: int) -> list[tuple[int, float]]:
     import numpy as np
 
     mx = float(row.max())
     log_sum = mx + math.log(float(np.exp(row - mx).sum()))
-    idx = np.argpartition(-row, min(k, len(row) - 1))[:k]
+    # PAD исключается до отбора k лучших. Нормировка остаётся по всему словарю.
+    ranked = row.copy()
+    ranked[pad_id] = -np.inf
+    count = min(k, len(row) - 1)
+    idx = np.argpartition(-ranked, count)[:count]
     return sorted(
         ((int(i), float(row[i]) - log_sum) for i in idx),
         key=lambda x: -x[1],
@@ -146,7 +150,7 @@ def beam_search(encoder, decoder, hidden, meta, beams: int) -> list[int]:
         candidates = []
         for b in range(batch):
             row = logits[b, step_len - 1, :]
-            for token_id, lp in log_softmax_topk(row, beams):
+            for token_id, lp in log_softmax_topk(row, beams, meta["pad_token_id"]):
                 candidates.append((b, token_id, live[b][1] + lp))
 
         candidates.sort(key=lambda x: -x[2])
@@ -167,6 +171,7 @@ def beam_search(encoder, decoder, hidden, meta, beams: int) -> list[int]:
         if len(done) >= beams:
             best_done = max(score(t, l) for t, l in done)
             if not nxt or max(score(t, l) for t, l in nxt) <= best_done:
+                live = []  # Предыдущие префиксы больше не участвуют в выборе.
                 break
         live = nxt
 
