@@ -6,3 +6,8 @@ app/libs/*.jar
 out/
 .idea/
 *.iml
+*.jks
+*.keystore
+*.p12
+*.pfx
+keystore.properties
