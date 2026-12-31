@@ -164,5 +164,6 @@
       "sha": "2b13a18083422caab335adf151ff27b5bd492d85"
     }
   ],
-  "encoding": "base64"
+  "encoding": "base64",
+  "tag": "v0.6.3-preview"
 }

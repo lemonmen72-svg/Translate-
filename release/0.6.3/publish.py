@@ -92,10 +92,12 @@ def check_apk():
 
 
 def find_release():
-    results = [r for r in api("releases?per_page=100") if r["tag_name"] == TAG]
+    results = [r for r in api("releases?per_page=100") if r["tag_name"] == TAG or
+               (r["draft"] and r["name"] == TITLE and r["target_commitish"] == COMMIT)]
     require(len(results) <= 1, "Обнаружено несколько релизов")
     if results:
         r = results[0]
+        print("Проверка релиза", r["id"], r["tag_name"], r["target_commitish"], r["draft"], flush=True)
         require(r["name"] == TITLE and r["target_commitish"] == COMMIT and r["prerelease"],
                 "Этот тег уже занят другим выпуском")
         return r
@@ -163,12 +165,15 @@ def publish():
             "Неверные контрольные суммы")
     assets[CHECKSUMS] = digest(OUT / CHECKSUMS)
     release = find_release()
-    if not release:
-        require(not api("git/matching-refs/tags/" + TAG), "Тег уже существует")
-        gh("release", "create", TAG, "-R", REPO, "--draft", "--prerelease", "--target",
-           COMMIT, "--title", TITLE, "--notes-file", NOTES)
+    # Черновик уже создан. Новый не создаём, даже если индекс GitHub ещё не обновился.
+    for pause in (3, 6, 12):
+        if release:
+            break
+        time.sleep(pause)
         release = find_release()
+    require(release is not None, "Созданный черновик пока не виден в API")
     endpoint = "releases/" + str(release["id"])
+    release = api(endpoint)
     if release["draft"]:
         existing = verify(release, assets)
         for name in assets:
@@ -176,11 +181,16 @@ def publish():
                 continue
             print("Загрузка", name, flush=True)
             gh("release", "upload", TAG, OUT / name, "-R", REPO)
-        verify(api(endpoint), assets, True)
-        gh("release", "edit", TAG, "--draft=false", "--prerelease", "--latest=false", "-R", REPO)
-    final = api(endpoint)
+        def complete():
+            verify(api(endpoint), assets, True)
+        retry(complete)
+        # Зафиксируем ответ публикации напрямую. Не используем потенциально устаревший список.
+        final = json.loads(gh("api", "--method", "PATCH", f"repos/{REPO}/{endpoint}",
+                             "-F", "draft=false", "-F", "prerelease=true", "-f", "make_latest=false"))
+    else:
+        final = api(endpoint)
     verify(final, assets, True)
-    require(not final["draft"] and api("git/ref/tags/" + TAG)["object"]["sha"] == COMMIT,
+    require(not final["draft"] and retry(api, "git/ref/tags/" + TAG)["object"]["sha"] == COMMIT,
             "Не удалось подтвердить публикацию")
     print(final["html_url"], flush=True)
 
