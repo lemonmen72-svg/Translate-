@@ -1,0 +1,35 @@
+name: Выпустить проверенную сборку 0.6.3
+on:
+  push:
+    branches: ["codex/overlay-translator-0.6.3"]
+    paths: ["release/0.6.3/files.json"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: translate-release-0.6.3
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'lemonmen72-svg/Translate-' && github.event.deleted == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Проверить уже подписанный APK и собрать архивы из моделей релиза models-v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 release/0.6.3/publish.py prepare
+      - name: Опубликовать только проверенные файлы в новом предварительном релизе
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 release/0.6.3/publish.py publish
