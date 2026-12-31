@@ -1,7 +1,7 @@
 package ru.translate.overlay.mt
 
 /** Результат перевода одной фразы. */
-data class MtResult(val text: String, val elapsedMs: Long)
+data class MtResult(val text: String, val elapsedMs: Long, val warning: String? = null)
 
 /**
  * Перевод на русский.
@@ -10,6 +10,11 @@ data class MtResult(val text: String, val elapsedMs: Long)
  * реализация создаётся под конкретный исходный язык и живёт всю сессию.
  */
 interface Translator {
+    val accelerated: Boolean get() = false
+    val fastDecoderActive: Boolean get() = accelerated
+
+    /** Ограничить число лучей со следующей фразы, не загружая модели повторно. */
+    fun setBeamLimit(limit: Int) {}
 
     /** Готовит модели. Может качать их по сети, поэтому suspend. */
     suspend fun prepare(onProgress: (String, Int) -> Unit = { _, _ -> })

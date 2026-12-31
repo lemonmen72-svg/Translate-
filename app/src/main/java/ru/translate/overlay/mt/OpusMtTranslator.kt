@@ -30,26 +30,21 @@ import java.io.File
  */
 class OpusMtTranslator private constructor(
     private val stages: List<Seq2SeqOnnx>,
+    private val pairs: List<String>,
+    var gameGlossary: Boolean,
 ) : Translator {
+
+    override val accelerated: Boolean get() = stages.all { it.accelerated }
+
+    override fun setBeamLimit(limit: Int) = stages.forEach { it.setBeamLimit(limit) }
 
     override suspend fun prepare(onProgress: (String, Int) -> Unit) = Unit
 
     override suspend fun translate(text: String): MtResult = withContext(Dispatchers.Default) {
-        val started = System.nanoTime()
         val jobContext = coroutineContext
-        val sentences = TextSplitter.split(text)
-        val out = StringBuilder(text.length + 16)
-        for (sentence in sentences) {
-            var current = sentence
-            for (stage in stages) {
-                current = stage.translate(current) { jobContext.ensureActive() }
-                if (current.isBlank()) break
-            }
-            if (current.isBlank()) continue
-            if (out.isNotEmpty()) out.append(' ')
-            out.append(current.trim())
+        TranslationQuality.translate(text, pairs, gameGlossary) { index, part ->
+            stages[index].decode(part) { jobContext.ensureActive() }
         }
-        MtResult(out.toString().trim(), (System.nanoTime() - started) / 1_000_000)
     }
 
     override fun release() {
@@ -57,6 +52,12 @@ class OpusMtTranslator private constructor(
     }
 
     companion object {
+
+        /** Та же подготовка доступна с экрана загрузки, без запуска ONNX. */
+        suspend fun prepareFast(store: ModelStore, entries: List<ModelStore.Entry>): Int =
+            withContext(Dispatchers.IO) {
+                entries.distinctBy { it.key }.count { FastDecoder.prepare(store, it) != null }
+            }
 
         /** Ключи файлов одной пары. */
         fun keysFor(pair: String): List<String> = listOf(
@@ -78,6 +79,7 @@ class OpusMtTranslator private constructor(
             store: ModelStore,
             beams: Int,
             onProgress: (String, Int) -> Unit = { _, _ -> },
+            gameGlossary: Boolean = false,
         ): OpusMtTranslator {
             val chains = lang.opusMtChains
             require(chains.isNotEmpty()) { "Для ${lang.title} перевод не нужен" }
@@ -93,6 +95,8 @@ class OpusMtTranslator private constructor(
                 withContext(Dispatchers.IO) {
                     for (pair in chains[choice]) {
                         ensureActive()
+                        val decoder = byKey.getValue(ModelKeys.mtDecoder(pair))
+                        val fast = FastDecoder.prepare(store, decoder)
                         stages.add(
                             Seq2SeqOnnx.load(
                                 encoderPath = path(ModelKeys.mtEncoder(pair)),
@@ -101,11 +105,12 @@ class OpusMtTranslator private constructor(
                                 vocabJson = File(path(ModelKeys.mtTarget(pair))).readText(),
                                 metaJson = File(path(ModelKeys.mtMeta(pair))).readText(),
                                 beams = beams,
+                                fastDecoderPath = fast?.absolutePath,
                             )
                         )
                     }
                 }
-                return OpusMtTranslator(stages)
+                return OpusMtTranslator(stages, chains[choice], gameGlossary)
             } catch (error: Throwable) {
                 stages.forEach { runCatching { it.close() } }
                 throw error

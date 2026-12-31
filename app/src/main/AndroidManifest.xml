@@ -9,6 +9,8 @@
          SecurityException на Android 14+ -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <!-- Для RECORD_AUDIO при возврате к видео. Источник только AudioPlaybackCapture. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Разовая загрузка моделей -->
     <uses-permission android:name="android.permission.INTERNET" />
@@ -37,12 +39,40 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
         </activity>
+
+        <!-- Отдельная задача возвращает пользователя в исходное приложение.
+             noHistory здесь нельзя, иначе пропадут результаты диалогов Android. -->
+        <activity
+            android:name=".service.TileStartActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTask"
+            android:taskAffinity="${applicationId}.tile"
+            android:theme="@style/Theme.OverlayTranslator.Tile" />
+
+        <service
+            android:name=".service.TranslatorTileService"
+            android:exported="true"
+            android:label="@string/translator_tile"
+            android:icon="@drawable/ic_qs_translate"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="true" />
+        </service>
 
         <service
             android:name=".service.TranslateService"
             android:exported="false"
-            android:foregroundServiceType="mediaProjection" />
+            android:foregroundServiceType="mediaProjection|microphone" />
 
     </application>
 

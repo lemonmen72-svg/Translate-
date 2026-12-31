@@ -21,10 +21,9 @@ class SentencePieceUnigram private constructor(
     private val maxPieceLength: Int,
 ) {
 
-    /**
-     * Разбивает текст на куски. Неизвестные символы отдаются по одному —
-     * маппинг в unk делает вызывающая сторона, у неё есть словарь.
-     */
+    private val unknownPenalty = (pieces.values.minOrNull() ?: -20f) - 10f
+
+    /** Как в SentencePiece, последовательность неизвестных символов даёт один фрагмент. */
     fun encode(text: String): List<String> {
         val normalized = normalize(text)
         if (normalized.isEmpty()) return emptyList()
@@ -47,11 +46,12 @@ class SentencePieceUnigram private constructor(
                     backLength[i + len] = len
                 }
             }
-            // Одиночный символ как аварийный выход: иначе неизвестный символ
-            // обрывает всю динамику и текст теряется целиком.
-            if (best[i + 1] == Float.NEGATIVE_INFINITY) {
-                best[i + 1] = best[i] + UNKNOWN_PENALTY
-                backLength[i + 1] = 1
+            // Суррогатную пару (эмодзи, редкий иероглиф) нельзя делить
+            // на два неизвестных токена.
+            val width = Character.charCount(normalized.codePointAt(i))
+            if (normalized.substring(i, i + width) !in pieces && best[i + width] < best[i] + unknownPenalty) {
+                best[i + width] = best[i] + unknownPenalty
+                backLength[i + width] = width
             }
         }
 
@@ -59,8 +59,16 @@ class SentencePieceUnigram private constructor(
         var index = n
         while (index > 0) {
             val len = backLength[index].coerceAtLeast(1)
-            result.add(normalized.substring(index - len, index))
+            val end = index
             index -= len
+            if (normalized.substring(index, end) !in pieces) {
+                while (index > 0) {
+                    val previous = index - backLength[index].coerceAtLeast(1)
+                    if (normalized.substring(previous, index) in pieces) break
+                    index = previous
+                }
+            }
+            result.add(normalized.substring(index, end))
         }
         result.reverse()
         return result
@@ -73,9 +81,10 @@ class SentencePieceUnigram private constructor(
             .trim()
 
     private fun normalize(text: String): String {
-        val nfkc = Normalizer.normalize(text.trim(), Normalizer.Form.NFKC)
+        val nfkc = Normalizer.normalize(text, Normalizer.Form.NFKC)
         if (nfkc.isEmpty()) return ""
-        val collapsed = nfkc.replace(WHITESPACE, " ")
+        val collapsed = nfkc.replace(WHITESPACE, " ").trim(' ')
+        if (collapsed.isEmpty()) return ""
         return SPACE_MARK + collapsed.replace(' ', SPACE_MARK)
     }
 
@@ -83,13 +92,8 @@ class SentencePieceUnigram private constructor(
         /** Символ U+2581, которым SentencePiece помечает начало слова. */
         const val SPACE_MARK = '▁'
 
-        private val WHITESPACE = Regex("\\s+")
-
-        /**
-         * Штраф за неизвестный символ. Должен быть заметно хуже любого реального
-         * куска, чтобы динамика не предпочитала разбор по буквам.
-         */
-        private const val UNKNOWN_PENALTY = -20f
+        // Дополнительные разделители nmt_nfkc трёх исходных моделей.
+        private val WHITESPACE = Regex("""[\p{Z}\t\n\f\r\u200B\u200E\u200F\uFEFF]+""")
 
         /**
          * Загружает куски из JSON вида `[["▁the", -3.2], ...]`, выгруженного
@@ -102,7 +106,7 @@ class SentencePieceUnigram private constructor(
             for (i in 0 until array.length()) {
                 val entry = array.getJSONArray(i)
                 val piece = entry.getString(0)
-                if (piece.isEmpty()) continue
+                if (piece.isEmpty() || piece == "<s>" || piece == "</s>" || piece == "<unk>") continue
                 map[piece] = entry.getDouble(1).toFloat()
                 if (piece.length > maxLength) maxLength = piece.length
             }

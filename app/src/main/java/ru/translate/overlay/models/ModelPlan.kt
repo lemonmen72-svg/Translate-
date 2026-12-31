@@ -22,17 +22,20 @@ internal data class ModelPlan(
     val denoise: DenoiseMode,
     val punctuation: Boolean,
 ) {
+    val tiny = profile == Profile.TINY_ASR && profile.supports(lang)
     private val streaming = profile.asrMode == AsrMode.STREAMING
     private val streamModel = lang.streamingModel(chunk)
     private val needsDenoise = !streaming && denoise == DenoiseMode.GTCRN
-    private val needsPunctuation = punctuation && lang.supportsPunctuationModel &&
+    private val needsPunctuation = !tiny && punctuation && lang.supportsPunctuationModel &&
         !(streaming && streamModel.hasPunctuation)
     private val piper = voice.modelId.takeIf { tts }
 
     val needsMlKit = lang.needsTranslation && backend == MtBackend.ML_KIT
 
     internal val baseKeys = buildList {
-        if (streaming) {
+        if (tiny) {
+            // Распознаватель и VAD встроены в APK. Никаких запросов к ZIP для них.
+        } else if (streaming) {
             val model = streamModel.id
             add(ModelKeys.streamEncoder(model))
             add(ModelKeys.streamDecoder(model))
@@ -64,7 +67,7 @@ internal data class ModelPlan(
     /** Полный объём загрузки из models-v1 без учёта кеша и пакетов Google. */
     val approxMb: Int
         get() {
-            var mb = if (streaming) streamModel.approxMb else profile.asrModel.approxMb + 1
+            var mb = if (tiny) 0 else if (streaming) streamModel.approxMb else profile.asrModel.approxMb + 1
             if (needsDenoise) mb += 1
             if (needsPunctuation) mb += 76
             if (speakerLabels) mb += 28
@@ -81,7 +84,7 @@ internal data class ModelPlan(
         }
 
     suspend fun requiredFiles(store: ModelStore): List<ModelStore.Entry> {
-        val base = store.resolve(baseKeys)
+        val base = if (baseKeys.isEmpty()) emptyList() else store.resolve(baseKeys)
         val translation = if (opusCandidates.isEmpty()) {
             emptyList()
         } else {
@@ -92,8 +95,13 @@ internal data class ModelPlan(
 
     suspend fun download(store: ModelStore, onProgress: (String, Int) -> Unit) {
         onProgress("Проверка моделей", 0)
-        store.ensure(requiredFiles(store)) { label, percent ->
+        val inputs = requiredFiles(store.forSession())
+        if (inputs.isNotEmpty()) store.ensure(inputs) { label, percent ->
             if (percent < 100) onProgress(label, percent)
+        }
+        if (opusCandidates.isNotEmpty()) {
+            onProgress("Подготовка быстрого Opus-MT", 99)
+            OpusMtTranslator.prepareFast(store, inputs)
         }
         if (needsMlKit) {
             // ML Kit не сообщает объём загрузки. Выводим отдельный этап.

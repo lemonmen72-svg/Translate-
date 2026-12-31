@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.widget.Toast
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CancellationException
@@ -57,9 +58,12 @@ class TranslateService : LifecycleService() {
     private var projectionCallback: MediaProjection.Callback? = null
     private var sessionJob: Job? = null
     private var observers: Job? = null
+    private var pipeline: Pipeline? = null
+    private val finishDeadline = Runnable { if (stopping) sessionJob?.cancel() }
     private var latestStartId = 0
     private var stopping = false
     private var destroyed = false
+    private var startedFromTile = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -72,19 +76,23 @@ class TranslateService : LifecycleService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         latestStartId = startId
-        if (intent?.action == ACTION_STOP) {
-            if (sessionJob == null) stopSelfResult(startId) else requestStop()
+        if (intent?.action == ACTION_STOP || intent?.action == ACTION_CANCEL) {
+            if (sessionJob == null) stopSelfResult(startId)
+            else requestStop(saveLast = intent.action == ACTION_STOP && settings.saveLast)
             return START_NOT_STICKY
         }
         // В том числе не запускаем новую сессию, пока старая завершает JNI-вызовы.
         if (sessionJob != null) return START_NOT_STICKY
 
         stopping = false
+        startedFromTile = intent?.getBooleanExtra(EXTRA_FROM_TILE, false) == true
         SessionState.reset()
         SessionState.setStage(Stage.Loading)
         try {
             val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
-            val data: Intent? = intent?.getParcelableExtra(EXTRA_DATA)
+            val data = intent?.let {
+                androidx.core.content.IntentCompat.getParcelableExtra(it, EXTRA_DATA, Intent::class.java)
+            }
             check(resultCode == Activity.RESULT_OK && data != null) {
                 "Согласие на захват звука не получено"
             }
@@ -98,21 +106,22 @@ class TranslateService : LifecycleService() {
         } catch (e: Exception) {
             Log.e(TAG, "Запуск сессии не удался", e)
             finishSession(e.userMessage("Не удалось запустить захват звука"))
+        } finally {
+            if (startedFromTile) tileStarting.value = false
         }
         return START_NOT_STICKY
     }
 
     private fun startForegroundWithType() {
         val notification = buildNotification(Stage.Loading.label)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        // Запись начнётся после загрузки моделей, когда на экране уже может быть
+        // плеер. С Android 11 для RECORD_AUDIO нужен соответствующий тип службы.
+        // В AudioCapture применяется исключительно системный микшер приложений.
+        var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         }
+        startForeground(NOTIFICATION_ID, notification, type)
     }
 
     private fun startSession(resultCode: Int, data: Intent) {
@@ -145,6 +154,7 @@ class TranslateService : LifecycleService() {
         observers = observeState()
 
         val runner = Pipeline(applicationContext, settings, thermal)
+        pipeline = runner
         var failure: String? = null
         val job = lifecycleScope.launch(Dispatchers.Default) {
             try {
@@ -192,9 +202,7 @@ class TranslateService : LifecycleService() {
             // Канал, а не StateFlow: подряд идущие фразы одной реплики StateFlow
             // конфлейтит, и текст молча пропадал.
             SessionState.phrases.collect { phrase ->
-                overlay?.setPhrase(
-                    phrase.translatedText, phrase.sourceText, phrase.speaker, phrase.endedAtMs,
-                )
+                overlay?.setPhrase(phrase)
             }
         }
         launch {
@@ -228,12 +236,23 @@ class TranslateService : LifecycleService() {
     }
 
     /** Управление сеансом и окном выполняется только на главном потоке. */
-    private fun requestStop() {
-        if (stopping) return
+    private fun requestStop(saveLast: Boolean = false) {
+        if (stopping) {
+            if (!saveLast) sessionJob?.cancel()
+            return
+        }
         stopping = true
         SessionState.setStage(Stage.Stopping)
-        sessionJob?.cancel()
+        val flush = saveLast && pipeline?.requestFinish() == true
         releaseProjection()
+        observers?.cancel()
+        overlay?.hide()
+        overlay = null
+        if (flush) {
+            // Захват уже остановлен. Ждём ограниченное время только сохранения в историю.
+            notify(buildNotification("Сохраняю последнюю фразу"))
+            mainHandler.postDelayed(finishDeadline, 3500L)
+        } else sessionJob?.cancel()
     }
 
     private fun releaseProjection() {
@@ -245,6 +264,8 @@ class TranslateService : LifecycleService() {
     }
 
     private fun finishSession(error: String?) {
+        mainHandler.removeCallbacks(finishDeadline)
+        pipeline = null
         observers?.cancel()
         observers = null
         releaseProjection()
@@ -253,6 +274,9 @@ class TranslateService : LifecycleService() {
         overlay = null
         sessionJob = null
         SessionState.finish(error)
+        if (startedFromTile && error != null && !destroyed) {
+            Toast.makeText(this, error, Toast.LENGTH_LONG).show()
+        }
         if (!destroyed) {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelfResult(latestStartId)
@@ -266,6 +290,7 @@ class TranslateService : LifecycleService() {
 
     override fun onDestroy() {
         destroyed = true
+        mainHandler.removeCallbacks(finishDeadline)
         if (sessionJob != null) {
             requestStop()
             overlay?.hide()
@@ -289,8 +314,8 @@ class TranslateService : LifecycleService() {
         )
         val stop = PendingIntent.getService(
             this,
-            1,
-            Intent(this, TranslateService::class.java).setAction(ACTION_STOP),
+            if (stopping) 3 else 1,
+            Intent(this, TranslateService::class.java).setAction(if (stopping) ACTION_CANCEL else ACTION_STOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         return Notification.Builder(this, App.CHANNEL_ID)
@@ -298,11 +323,11 @@ class TranslateService : LifecycleService() {
                 "${getString(R.string.app_name)} ${BuildConfig.VERSION_NAME}"
             )
             .setContentText(label)
-            .setSmallIcon(R.drawable.ic_launcher)
+            .setSmallIcon(R.drawable.ic_qs_translate)
             .setContentIntent(open)
             .setOngoing(true)
             .addAction(
-                Notification.Action.Builder(null, "Остановить", stop).build()
+                Notification.Action.Builder(null, if (stopping) "Отменить" else "Остановить", stop).build()
             )
             .build()
     }
@@ -311,21 +336,24 @@ class TranslateService : LifecycleService() {
         private const val TAG = "TranslateService"
         private const val NOTIFICATION_ID = 42
 
+        private const val ACTION_CANCEL = "ru.translate.overlay.CANCEL"
         private const val ACTION_STOP = "ru.translate.overlay.STOP"
         private const val EXTRA_RESULT_CODE = "result_code"
         private const val EXTRA_DATA = "data"
+        private const val EXTRA_FROM_TILE = "from_tile"
 
-        fun start(context: Context, resultCode: Int, data: Intent) {
+        fun start(context: Context, resultCode: Int, data: Intent, fromTile: Boolean = false) {
             val intent = Intent(context, TranslateService::class.java)
                 .putExtra(EXTRA_RESULT_CODE, resultCode)
                 .putExtra(EXTRA_DATA, data)
+                .putExtra(EXTRA_FROM_TILE, fromTile)
             context.startForegroundService(intent)
         }
 
-        fun stop(context: Context) {
+        fun stop(context: Context, immediately: Boolean = false): Boolean {
             val intent = Intent(context, TranslateService::class.java)
-                .setAction(ACTION_STOP)
-            runCatching { context.startService(intent) }
+                .setAction(if (immediately) ACTION_CANCEL else ACTION_STOP)
+            return runCatching { context.startService(intent) != null }.getOrDefault(false)
         }
     }
 }

@@ -7,8 +7,8 @@ plugins {
 // Версия задаётся здесь одним местом: отсюда её берут и манифест, и интерфейс,
 // и имя файла APK. Иначе они разъезжаются, и по присланному файлу становится
 // непонятно, что именно в нём собрано.
-val appVersionName = "0.6.1"
-val appVersionCode = 11
+val appVersionName = "0.6.3"
+val appVersionCode = 13
 
 // Короткий хеш коммита: в CI приходит из окружения, локально его нет.
 // Нужен, чтобы по установленному приложению можно было точно сказать, из какого
@@ -54,9 +54,9 @@ android {
     buildTypes {
         debug {
             // Отдельная установка рядом со сборками, подписанными старым ключом.
-            applicationIdSuffix = ".offline"
+            applicationIdSuffix = ".panel"
             versionNameSuffix = "-preview"
-            resValue("string", "launcher_name", "Переводчик 0.6.1")
+            resValue("string", "launcher_name", "Переводчик 0.6.3")
         }
         release {
             resValue("string", "launcher_name", "Переводчик поверх")

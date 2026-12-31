@@ -32,44 +32,56 @@ object HallucinationFilter {
     sealed interface Verdict {
         data object Accept : Verdict
         data class Reject(val reason: String) : Verdict
+        data class Suspect(val reason: String) : Verdict
     }
 
-    fun check(text: String, segmentDurationMs: Long): Verdict {
+    /**
+     * Длительность активного звука передаётся отдельно. null означает, что измерения
+     * нет. Даже известная фраза из титров может быть произнесена в самом ролике.
+     */
+    fun check(text: String, segmentDurationMs: Long, speechMs: Long? = null): Verdict {
         val trimmed = text.trim()
-        if (trimmed.isEmpty()) return Verdict.Reject("пусто")
-
-        // Односимвольный результат — обычно артефакт, а не реплика.
-        if (trimmed.length < 2 && !TextSplitter.isCjk(trimmed.first())) {
-            return Verdict.Reject("слишком коротко")
-        }
-
+        if (trimmed.none { it.isLetterOrDigit() }) return Verdict.Reject("нет слов")
+        if (speechMs != null && speechMs <= 0L) return Verdict.Reject("нет сигнала")
         val normalized = trimmed.lowercase().trim(*TRIM_CHARS)
+        val repeated = repeatedPhrase(normalized)
+        if (repeated || maxWordRepeatFraction(trimmed) > MAX_REPEAT_FRACTION) {
+            return Verdict.Suspect("возможен повтор слов")
+        }
+        if (trimmed.length >= MIN_LEN_FOR_GZIP && compressionRatio(trimmed) > MAX_COMPRESSION_RATIO) {
+            return Verdict.Suspect("возможен повтор фразы")
+        }
         if (normalized in KNOWN_HALLUCINATIONS) {
-            return Verdict.Reject("типовая галлюцинация")
-        }
-
-        if (trimmed.length >= MIN_LEN_FOR_GZIP) {
-            val ratio = compressionRatio(trimmed)
-            if (ratio > MAX_COMPRESSION_RATIO) {
-                return Verdict.Reject("зацикливание, сжатие %.1f".format(ratio))
+            val minimum = (normalized.count { it.isLetterOrDigit() } * 18L).coerceIn(180L, 750L)
+            if (speechMs == null || speechMs < minimum ||
+                segmentDurationMs in 1 until minimum) {
+                return Verdict.Suspect("возможны титры на фоне")
             }
         }
-
-        val repeat = maxWordRepeatFraction(trimmed)
-        if (repeat > MAX_REPEAT_FRACTION) {
-            return Verdict.Reject("повторы %d%%".format((repeat * 100).toInt()))
+        if (trimmed.length < 2 && !TextSplitter.isCjk(trimmed.first()) &&
+            !trimmed.first().isDigit()) {
+            return Verdict.Suspect("слишком коротко")
         }
-
-        if (segmentDurationMs > 0) {
-            val charsPerSec = trimmed.length * 1000.0 / segmentDurationMs
-            if (charsPerSec > MAX_CHARS_PER_SEC) {
-                return Verdict.Reject("нереальная скорость речи")
-            }
+        if (segmentDurationMs > 0L && trimmed.length * 1000.0 / segmentDurationMs > MAX_CHARS_PER_SEC) {
+            return Verdict.Suspect("слишком много текста для реплики")
         }
-
         return Verdict.Accept
     }
 
+    /** Проверяем повтор целого предложения даже тогда, когда каждое слово встречается лишь дважды. */
+    private fun repeatedPhrase(text: String): Boolean {
+        val words = text.split(WORD_SPLIT).filter { it.isNotBlank() }
+        val n = words.size
+        if (n < 2) { return text.split(SENTENCE_SPLIT).filter { it.isNotBlank() }.zipWithNext().any { (a,b) -> a == b } }
+        if (n == 2 && words[0] == words[1]) return true
+        for (size in 2..minOf(40, n / 2)) {
+            if ((size until n).all { words[it] == words[it % size] }) return true
+        }
+        val sentences = text.split(SENTENCE_SPLIT).map { it.trim() }.filter { it.isNotBlank() }
+        return sentences.zipWithNext().any { (a, b) -> a == b }
+    }
+
+    private val SENTENCE_SPLIT = Regex("[.!?…。！？]+")
     /** Длина текста, делённая на длину его gzip. */
     fun compressionRatio(text: String): Double {
         val raw = text.toByteArray(Charsets.UTF_8)
@@ -139,3 +151,5 @@ object HallucinationFilter {
         "チャンネル登録お願いします",
     )
 }
+
+

@@ -9,3 +9,6 @@
 # ML Kit подтягивает модели через рефлексию.
 -keep class com.google.mlkit.** { *; }
 -dontwarn com.google.mlkit.**
+
+# Символы JNI закреплены в tools/tinyasr/bridge.c.
+-keep class ru.translate.overlay.asr.tiny.TinyNative { *; }

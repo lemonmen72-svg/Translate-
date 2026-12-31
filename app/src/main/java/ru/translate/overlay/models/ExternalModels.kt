@@ -53,7 +53,19 @@ internal object ExternalModels {
         return ExternalSource { entries, consume ->
             try {
                 if (zip) {
-                    resolver.stream(selected).use { ModelArchive.read(it, entries, consume) }
+                    // Потоковые провайдеры не дают перемещаться по файлу.
+                    // При невозможности открыть индекс возвращаемся к одному проходу.
+                    val descriptor = try {
+                        resolver.openFileDescriptor(selected, "r")
+                    } catch (_: IOException) { null } catch (_: UnsupportedOperationException) { null }
+                    val indexed = descriptor?.use { fd ->
+                        val zipFile = try {
+                            if (fd.statSize > 0) java.util.zip.ZipFile("/proc/self/fd/${fd.fd}") else null
+                        } catch (_: IOException) { null } catch (_: SecurityException) { null }
+                        if (zipFile != null) zipFile.use { ModelArchive.readIndexed(it, entries, consume) }
+                        zipFile != null
+                    }
+                    if (indexed != true) resolver.stream(selected).use { ModelArchive.read(it, entries, consume) }
                 } else {
                     readFolder(resolver, selected, entries, consume)
                 }

@@ -39,9 +39,31 @@ internal fun pcmFrame(data: ShortArray, sequence: Long, capturedAtMs: Long): Aud
     return AudioFrame(samples, sequence, capturedAtMs, sqrt(energy / samples.size).toFloat())
 }
 
+/** До очереди. Оставляем начало потока и 3,584 с тишины для подтверждения
+ * конца речи в том числе у модели 960 мс. Порог в один отсчёт учитывает
+ * округление при сведении PCM. Даже один более сильный отсчёт сохраняем. */
+internal class QuietFrames {
+    private var remaining = 6
+
+    fun keep(pcm: ShortArray): Boolean {
+        if (pcm.any { it > 1 || it < -1 }) {
+            remaining = 112
+            return true
+        }
+        if (remaining == 0) return false
+        remaining--
+        return true
+    }
+}
+
 /** Захват звука приложений, которые разрешили запись воспроизведения. */
 class AudioCapture(private val context: Context, private val projection: MediaProjection) {
-    fun frames(): Flow<AudioFrame> = flow {
+    fun frames(
+        bufferedFrames: Int = 16,
+        skipIdle: Boolean = false,
+        meter: (Long, Float) -> Unit = { _, _ -> },
+        stopped: () -> Boolean = { false },
+    ): Flow<AudioFrame> = flow {
         if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             throw SecurityException("Нет разрешения на запись звука. Разрешите доступ в настройках.")
         }
@@ -79,12 +101,14 @@ class AudioCapture(private val context: Context, private val projection: MediaPr
                 "Система не разрешила начать запись звука"
             }
             val pcm = ShortArray(FRAME_SAMPLES)
+            val quiet = if (skipIdle) QuietFrames() else null
             var offset = 0
             var sequence = 0L
             var lastDataAt = SystemClock.elapsedRealtime()
-            while (true) {
+            while (!stopped()) {
                 currentCoroutineContext().ensureActive()
                 val count = record.read(pcm, offset, pcm.size - offset, AudioRecord.READ_NON_BLOCKING)
+                if (stopped()) break
                 val now = SystemClock.elapsedRealtime()
                 when {
                     count == AudioRecord.ERROR_DEAD_OBJECT ->
@@ -102,7 +126,11 @@ class AudioCapture(private val context: Context, private val projection: MediaPr
                         offset += count
                         // Silero требует ровно 512 отсчётов, read может вернуть меньше.
                         if (offset == pcm.size) {
-                            emit(pcmFrame(pcm, sequence++, now))
+                            if (quiet?.keep(pcm) != false) {
+                                val frame = pcmFrame(pcm, sequence++, now)
+                                meter(now, frame.rms)
+                                emit(frame)
+                            } else meter(now, 0f)
                             offset = 0
                         }
                     }
@@ -112,7 +140,7 @@ class AudioCapture(private val context: Context, private val projection: MediaPr
             runCatching { record.stop() }
             record.release()
         }
-    }.buffer(capacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    }.buffer(capacity = bufferedFrames, onBufferOverflow = BufferOverflow.DROP_OLDEST)
         .flowOn(Dispatchers.IO)
 
     companion object {

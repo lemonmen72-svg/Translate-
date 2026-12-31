@@ -7,6 +7,9 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -14,6 +17,7 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
+import ru.translate.overlay.core.Phrase
 import ru.translate.overlay.core.Settings
 import ru.translate.overlay.core.SessionState
 import kotlin.math.abs
@@ -44,18 +48,10 @@ class SubtitleOverlay(
     private var translationView: TextView? = null
     private var sourceView: TextView? = null
     private var partialView: TextView? = null
-    private var collapsed = false
-
-    /** Текст предыдущей фразы: нужен, чтобы сдвинуть его в тусклую строку. */
-    private var lastTranslation: String? = null
-
-    /** Метка говорящего у текущей фразы, чтобы не перекрашивать зря. */
-    private var lastSpeaker: String? = null
-
-    /** Показанные ранее фразы: держим последние [HISTORY_LINES]. */
-    private val history = ArrayDeque<String>()
-
     private val queue = CaptionQueue()
+    private val collapsed: Boolean get() = queue.collapsed
+    private val current = mutableListOf<Caption>()
+    private val history = mutableListOf<Caption>()
     private val handler = Handler(Looper.getMainLooper())
     private val pumpRunnable = Runnable { pump() }
 
@@ -90,14 +86,17 @@ class SubtitleOverlay(
             orientation = LinearLayout.VERTICAL
             setPadding(padding, dp(6), padding, dp(6))
             background = GradientDrawable().apply {
-                cornerRadius = dp(12).toFloat()
+                cornerRadius = dp(16).toFloat()
                 setColor(backgroundColor())
             }
         }
 
         val status = TextView(context).apply {
-            setTextColor(Color.parseColor("#7FD1AE"))
+            setTextColor(Color.parseColor("#FF9669"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            minHeight = dp(26)
+            minWidth = dp(84)
+            gravity = Gravity.CENTER_VERTICAL
             text = "Слушаю"
         }
 
@@ -107,7 +106,7 @@ class SubtitleOverlay(
         // вывод приложения, а одна строка живёт всего пару секунд: отвёл взгляд —
         // фраза уже сменилась и вернуться к ней некуда.
         val previous = TextView(context).apply {
-            setTextColor(Color.parseColor("#8A93A5"))
+            setTextColor(Color.parseColor("#BCC8D7"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, settings.overlayFontSp - 3f)
             maxWidth = maxTextWidth
             // Две прошлые фразы, каждая может занять две строки.
@@ -121,19 +120,20 @@ class SubtitleOverlay(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, settings.overlayFontSp)
             setShadowLayer(6f, 0f, 1f, Color.BLACK)
             maxWidth = maxTextWidth
+            visibility = View.GONE
             text = ""
         }
 
         val sourceText = TextView(context).apply {
-            setTextColor(Color.parseColor("#9AA3B2"))
+            setTextColor(Color.parseColor("#BCC8D7"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, settings.overlayFontSp - 3f)
             maxWidth = maxTextWidth
-            visibility = if (settings.showSourceText) View.VISIBLE else View.GONE
+            visibility = View.GONE
             text = ""
         }
 
         val partial = TextView(context).apply {
-            setTextColor(Color.parseColor("#6F7787"))
+            setTextColor(Color.parseColor("#A9B6C7"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, settings.overlayFontSp - 4f)
             maxWidth = maxTextWidth
             maxLines = 2
@@ -146,7 +146,7 @@ class SubtitleOverlay(
         container.addView(translation)
         container.addView(sourceText)
         container.addView(partial)
-        attachDragAndCollapse(container, translation, sourceText)
+        attachDragAndCollapse(container)
 
         windowManager.addView(container, layoutParams)
         root = container
@@ -165,11 +165,7 @@ class SubtitleOverlay(
      * меньше [TAP_SLOP] считаем тапом.
      */
     @SuppressLint("ClickableViewAccessibility")
-    private fun attachDragAndCollapse(
-        container: View,
-        translation: TextView,
-        sourceText: TextView,
-    ) {
+    private fun attachDragAndCollapse(container: View) {
         var startX = 0
         var startY = 0
         var touchX = 0f
@@ -213,22 +209,15 @@ class SubtitleOverlay(
                         settings.overlayX = layoutParams.x
                         settings.overlayY = layoutParams.y
                     } else {
-                        collapsed = !collapsed
-                        val vis = if (collapsed) View.GONE else View.VISIBLE
-                        translation.visibility = vis
+                        val pending = queue.collapse(!collapsed)
+                        if (pending > 0) SessionState.noteHidden(pending)
+                        handler.removeCallbacks(pumpRunnable)
+                        current.clear()
+                        history.clear()
+                        render()
                         partialView?.visibility = if (collapsed || partialView?.text.isNullOrBlank()) {
                             View.GONE
                         } else View.VISIBLE
-                        previousView?.visibility = when {
-                            collapsed -> View.GONE
-                            previousView?.text.isNullOrBlank() -> View.GONE
-                            else -> View.VISIBLE
-                        }
-                        sourceText.visibility = when {
-                            collapsed -> View.GONE
-                            settings.showSourceText -> View.VISIBLE
-                            else -> View.GONE
-                        }
                     }
                     true
                 }
@@ -242,48 +231,95 @@ class SubtitleOverlay(
         statusView?.text = text
     }
 
-    fun setPhrase(translated: String, source: String, speaker: String?, endedAtMs: Long) {
-        queue.enqueue(Caption(translated, source, speaker, endedAtMs))
+    fun setPhrase(phrase: Phrase) {
+        val caption = Caption(phrase)
+        if (phrase.revision > 0) {
+            queue.revise(caption)
+            // Строка могла уже уйти с экрана. В таком случае правим только историю.
+            for (block in listOf(current, history)) {
+                val index = block.indexOfFirst { it.phrase?.id == phrase.id }
+                if (index >= 0) {
+                    block[index] = caption
+                    render()
+                    return
+                }
+            }
+            return
+        }
+        if (!queue.enqueue(caption)) {
+            SessionState.noteHidden(1)
+            return
+        }
         pump()
     }
 
-    /** Пересчитываем уже назначенный показ, если пришёл новый текст или сменился режим. */
+    /** Проверяем реальные размеры с учётом шрифта, меток и включённого оригинала. */
+    private fun fits(a: Caption, b: Caption): Boolean {
+        val translation = translationView ?: return false
+        val source = sourceView ?: return false
+        val screen = context.resources.displayMetrics
+        val available = minOf(maxTextWidth(), screen.widthPixels - layoutParams.x.coerceAtLeast(0) - dp(20))
+        if (layoutParams.x < 0 || available <= 0) return false
+        val pair = listOf(a, b)
+        fun fitsLine(view: TextView, line: String) =
+            '\n' !in line && view.paint.measureText(line) <= available
+        if (!pair.all { fitsLine(translation, it.label) }) return false
+        val originals = pair.map { it.original(settings.showSourceText) }.filter { it.isNotBlank() }
+        if (!originals.all { fitsLine(source, it) }) return false
+        val partial = partialView?.takeIf { it.visibility == View.VISIBLE }?.height ?: 0
+        val needed = dp(20) + (statusView?.height ?: dp(26)) + partial +
+            2 * translation.lineHeight + originals.size * source.lineHeight
+        return needed <= screen.heightPixels - layoutParams.y
+    }
+
     private fun pump() {
         handler.removeCallbacks(pumpRunnable)
-        while (root != null) {
+        while (root != null && !collapsed) {
             val now = SystemClock.elapsedRealtime()
-            val step = queue.poll(now, settings.syncCaptions)
-            if (step.missed > 0) SessionState.noteLate(step.missed)
+            val step = queue.poll(now, settings.syncCaptions, ::fits)
+            if (step.overflow > 0) SessionState.noteOverlayDropped(step.overflow)
+            if (step.missed > step.overflow) SessionState.noteLate(step.missed - step.overflow)
             if (step.delayMs != null) {
                 handler.postDelayed(pumpRunnable, step.delayMs)
                 return
             }
             val caption = step.caption ?: return
-            render(caption)
-            SessionState.captionShown(now - caption.endedAtMs)
+            if (!step.append) {
+                history.addAll(current)
+                while (history.size > HISTORY_LINES) history.removeAt(0)
+                current.clear()
+            }
+            current.add(caption)
+            render()
+            caption.phrase?.let { SessionState.captionShown(it, SystemClock.elapsedRealtime()) }
         }
     }
 
-    private fun render(phrase: Caption) {
-        val previous = lastTranslation
-        if (!previous.isNullOrBlank()) {
-            history.addLast(previous)
-            while (history.size > HISTORY_LINES) history.removeFirst()
-            previousView?.text = history.joinToString("\n")
-            previousView?.visibility = if (collapsed) View.GONE else View.VISIBLE
+    private fun render() {
+        previousView?.apply {
+            text = history.joinToString("\n") { it.label }
+            // Для двух текущих реплик оставляем всё место, историю сохраняем в приложении.
+            visibility = if (!collapsed && current.size == 1 && text.isNotBlank()) View.VISIBLE else View.GONE
         }
-        lastTranslation = if (phrase.speaker != null) "${phrase.speaker}: ${phrase.translated}" else phrase.translated
-        lastSpeaker = phrase.speaker
-
         translationView?.apply {
-            text = if (phrase.speaker == null) {
-                phrase.translated
-            } else {
-                "${phrase.speaker}: ${phrase.translated}"
+            text = SpannableStringBuilder().apply {
+                for (line in current) {
+                    if (isNotEmpty()) append('\n')
+                    val start = length
+                    append(line.label)
+                    if (length > start) setSpan(
+                        ForegroundColorSpan(colorFor(line.speaker)),
+                        start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                }
             }
-            setTextColor(colorFor(phrase.speaker))
+            visibility = if (collapsed || text.isBlank()) View.GONE else View.VISIBLE
         }
-        sourceView?.text = phrase.source
+        sourceView?.apply {
+            text = current.map { it.original(settings.showSourceText) }
+                .filter { it.isNotBlank() }.joinToString("\n")
+            visibility = if (!collapsed && text.isNotBlank()) View.VISIBLE else View.GONE
+        }
     }
 
     /**
@@ -309,7 +345,6 @@ class SubtitleOverlay(
 
     /** Применяет изменённые настройки прозрачности, шрифта и второй строки. */
     fun applySettings() {
-        pump()
         (root?.background as? GradientDrawable)?.setColor(backgroundColor())
         translationView?.setTextSize(TypedValue.COMPLEX_UNIT_SP, settings.overlayFontSp)
         previousView?.setTextSize(TypedValue.COMPLEX_UNIT_SP, settings.overlayFontSp - 3f)
@@ -326,27 +361,22 @@ class SubtitleOverlay(
         sourceView?.maxWidth = maxTextWidth
         partialView?.maxWidth = maxTextWidth
         clampPosition()
-        sourceView?.visibility = when {
-            collapsed -> View.GONE
-            settings.showSourceText -> View.VISIBLE
-            else -> View.GONE
-        }
+        render()
+        pump()
     }
 
     fun hide() {
         handler.removeCallbacks(pumpRunnable)
         queue.clear()
+        queue.collapse(false)
         history.clear()
+        current.clear()
         val view = root ?: return
         runCatching { windowManager.removeView(view) }
         root = null
         statusView = null
         previousView = null
         translationView = null
-        // История сбрасывается: иначе после повторного show в тусклой строке
-        // всплыла бы фраза из прошлой сессии.
-        lastTranslation = null
-        lastSpeaker = null
         sourceView = null
         partialView = null
     }

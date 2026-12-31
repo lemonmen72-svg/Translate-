@@ -11,6 +11,24 @@ internal fun missingFromSet(name: String) = ExternalModelException(
 
 /** Используем только доверенный список имён и контрольных сумм из APK. */
 internal object ModelArchive {
+    /** Открытый произвольно читаемый ZIP. Не декодируем ненужные записи. */
+    suspend fun readIndexed(
+        zip: java.util.zip.ZipFile,
+        entries: List<ModelStore.Entry>,
+        consume: suspend (ModelStore.Entry, InputStream) -> Unit,
+    ) {
+        if (zip.size() > 512) throw ExternalModelException("В архиве слишком много файлов.")
+        for (entry in entries.distinctBy { it.file }) {
+            currentCoroutineContext().ensureActive()
+            val item = zip.getEntry("TranslatorModels/${entry.file}") ?: zip.getEntry(entry.file)
+                ?: throw missingFromSet(entry.file)
+            if (item.isDirectory || item.size != entry.size) {
+                throw ExternalModelException("Размер файла ${entry.file} не совпадает. Проверьте архив моделей.")
+            }
+            zip.getInputStream(item).use { consume(entry, it) }
+        }
+    }
+
     suspend fun read(
         input: InputStream,
         entries: List<ModelStore.Entry>,

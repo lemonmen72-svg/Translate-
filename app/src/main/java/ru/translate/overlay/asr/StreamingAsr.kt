@@ -6,10 +6,8 @@ import com.k2fsa.sherpa.onnx.FeatureConfig
 import com.k2fsa.sherpa.onnx.OnlineModelConfig
 import com.k2fsa.sherpa.onnx.OnlineRecognizer
 import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
-import com.k2fsa.sherpa.onnx.OnlineStream
 import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import ru.translate.overlay.capture.AudioCapture
-import ru.translate.overlay.mt.TextSplitter
 
 /**
  * Потоковое распознавание: текст появляется по ходу речи, а не после её конца.
@@ -41,7 +39,7 @@ class StreamingAsr(
     /** Что делать с текущей гипотезой. */
     sealed interface Update {
         /** Гипотеза ещё уточняется: можно показать как предварительный текст. */
-        data class Partial(val text: String) : Update
+        data class Partial(val text: String, val id: Long) : Update
 
         /**
          * Текст можно переводить.
@@ -51,7 +49,13 @@ class StreamingAsr(
          * ожидании продолжения: он отрезан именно ради того, чтобы показать перевод
          * прямо сейчас.
          */
-        data class Final(val text: String, val forced: Boolean = false) : Update
+        data class Final(
+            val text: String,
+            val forced: Boolean,
+            val id: Long,
+            val startMs: Long,
+            val endMs: Long,
+        ) : Update
 
         data object Nothing : Update
     }
@@ -79,114 +83,79 @@ class StreamingAsr(
                 rule1 = EndpointRule(false, endpointSilenceSec * 2f, 0f),
                 // rule2: тишина после речи — основной признак конца фразы.
                 rule2 = EndpointRule(true, endpointSilenceSec, 0f),
-                // rule3: страховка от бесконечной фразы в непрерывном монологе.
-                rule3 = EndpointRule(false, 0f, 12f),
+                // Границы и лимит времени уже отслеживает StreamingText. Этот
+                // резервный сброс ограничивает только рост контекста Sherpa.
+                rule3 = EndpointRule(false, 0f, StreamingText.CONTEXT_MS / 1000f),
             ),
             enableEndpoint = true,
             decodingMethod = "greedy_search",
         ),
     )
 
-    private val stream: OnlineStream = recognizer.createStream()
+    private var stream = recognizer.createStream()
+    private val phrases = StreamingText()
+    private var received = 0L
+    private var finished = false
+    private var lastSoundMs = 0L
 
-    /**
-     * Сколько символов текущей гипотезы уже отдано в перевод.
-     *
-     * Именно счётчик символов, а не сохранённая строка-префикс: в промежуточных
-     * вариантах пробелы по краям обрезаются, и сравнение строк давало съезжающие
-     * смещения — часть текста уходила в перевод дважды.
-     */
-    private var consumedChars = 0
+    fun setLoadReduced(value: Boolean) { phrases.reduced = value }
 
-    /** Когда последний раз что-то ушло в перевод. Нужен для нарезки по времени. */
-    private var lastEmitAtMs = android.os.SystemClock.elapsedRealtime()
-
-    /**
-     * Скармливает кадр и возвращает, что делать дальше.
-     *
-     * Вызывать из фонового потока: внутри JNI и инференс.
-     */
+    /** Время привязано к поданному PCM, поэтому загрузка моделей не запускает таймер. */
     fun push(frame: FloatArray): Update {
+        check(!finished)
+        received += frame.size
+        val now = received * 1000L / AudioCapture.SAMPLE_RATE
+        if (frame.any { it > 0.001f || it < -0.001f }) lastSoundMs = now
         stream.acceptWaveform(frame, AudioCapture.SAMPLE_RATE)
-        while (recognizer.isReady(stream)) {
-            recognizer.decode(stream)
-        }
-
-        val text = recognizer.getResult(stream).text
-
-        // Гипотеза может укоротиться: распознавание уточняет её задним числом.
-        // Тогда прежнее смещение бессмысленно.
-        if (consumedChars > text.length) consumedChars = 0
-
-        if (recognizer.isEndpoint(stream)) {
-            recognizer.reset(stream)
-            val tail = text.substring(consumedChars).trim()
-            consumedChars = 0
-            lastEmitAtMs = android.os.SystemClock.elapsedRealtime()
-            return if (tail.isEmpty()) Update.Nothing else Update.Final(tail)
-        }
-
-        val rest = text.substring(consumedChars)
-        if (rest.isBlank()) return Update.Nothing
-
-        // Внутри реплики отдаём в перевод законченные предложения, не дожидаясь
-        // её конца: так субтитры идут ровным потоком, а не абзацем.
-        val cut = TextSplitter.lastSentenceBoundary(rest)
-        if (cut > 0) {
-            val ready = rest.substring(0, cut).trim()
-            consumedChars += cut
-            if (ready.isNotEmpty()) {
-                lastEmitAtMs = android.os.SystemClock.elapsedRealtime()
-                return Update.Final(ready)
-            }
-        }
-
-        // Принудительная нарезка — исправление настоящего дефекта.
-        //
-        // Раньше кусок отдавался в перевод ТОЛЬКО по знаку препинания. Если модель
-        // их не ставит — а этого никто не гарантирует, — на сплошном разговоре не
-        // отдавалось ничего до самой паузы. Пользователь видел ровно это: перевод
-        // появлялся, только когда речь останавливалась, и то сразу тремя кусками
-        // подряд, потому что накопленная реплика разом резалась на предложения.
-        //
-        // Теперь кусок уходит и без знаков: когда накопилось много текста или
-        // прошло много времени. Режем по последнему пробелу, чтобы не разрывать
-        // слово, и оставляем текущее недоговорённое слово следующему разу.
-        val forcedCut = TextSplitter.forcedBoundary(
-            rest, android.os.SystemClock.elapsedRealtime() - lastEmitAtMs,
-        )
-        if (forcedCut > 0) {
-            val ready = rest.substring(0, forcedCut).trim()
-            consumedChars += forcedCut
-            if (ready.isNotEmpty()) {
-                lastEmitAtMs = android.os.SystemClock.elapsedRealtime()
-                return Update.Final(ready, forced = true)
-            }
-        }
-
-        return Update.Partial(rest.trim())
+        return decode(now, false)
     }
 
-    /** Досасывает хвост при остановке сессии. */
-    fun finish(): String {
-        stream.inputFinished()
+    private fun decode(now: Long, finish: Boolean): Update {
+        var changed = false
         while (recognizer.isReady(stream)) {
             recognizer.decode(stream)
+            changed = true
         }
-        val text = recognizer.getResult(stream).text
-        val tail = if (consumedChars <= text.length) {
-            text.substring(consumedChars)
-        } else {
-            text
+        // Конец у трансдьюсера определяется по уже декодированным кадрам.
+        // В паузе между шагами проверяем только срок выдачи сохранённого текста.
+        if (!changed && !finish) return phrases.tick(now)
+        val r = recognizer.getResult(stream)
+        val suggested = !finish && recognizer.isEndpoint(stream)
+        val checkpoint = suggested && phrases.atContextLimit(now)
+        val endpoint = finish || !checkpoint && phrases.confirmEndpoint(suggested, r.text, now, lastSoundMs)
+        val event = phrases.accept(r.text, r.tokens, r.timestamps, now, endpoint, lastSoundMs)
+        if (checkpoint) {
+            phrases.checkpoint(now)
+            recognizer.reset(stream)
+        } else if (endpoint && !finish) {
+            recognizer.reset(stream)
+            lastSoundMs = 0L
         }
-        consumedChars = 0
-        lastEmitAtMs = android.os.SystemClock.elapsedRealtime()
-        return tail.trim()
+        return event
+    }
+
+    /** Последний неполный блок дополняем тишиной, не прибавляя её ко времени речи. */
+    fun finish(): Update.Final? {
+        if (finished || received == 0L) return null
+        finished = true
+        stream.acceptWaveform(FloatArray(AudioCapture.SAMPLE_RATE * 12 / 10), AudioCapture.SAMPLE_RATE)
+        stream.inputFinished()
+        return decode(received * 1000L / AudioCapture.SAMPLE_RATE, true) as? Update.Final
+    }
+
+    /** Сбрасываем и внутреннюю очередь недекодированных отсчётов при разрыве захвата. */
+    fun reset() {
+        val replacement = recognizer.createStream()
+        stream.release()
+        stream = replacement
+        received = 0L
+        lastSoundMs = 0L
+        finished = false
+        phrases.reset()
     }
 
     fun release() {
         runCatching { stream.release() }
         runCatching { recognizer.release() }
     }
-
 }

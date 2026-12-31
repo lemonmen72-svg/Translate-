@@ -1,0 +1,29 @@
+{
+  "commit": "c2e03f26442ab2e4b9e14c3919a85eede2f86d84",
+  "files": {
+    "Cargo.toml": "23592e87e9ab4211b50490d267fc4fa648f87811",
+    "LICENSE": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+    "include/tinyasr.h": "2e97db74fb34a57ca76f9f52c70d263620d5b6be",
+    "include/tinylid.h": "67c2980ec9ce21c59df2096e2b38519986e9a090",
+    "src/compat.rs": "6edbe2439ea19afc8a26198aed9edf8c0469f93d",
+    "src/context.rs": "b2074108a458ccb72cc081a052d439627b46e844",
+    "src/fbank.rs": "febdeb0d80c9489d33a816bfc0523607b5438e20",
+    "src/ffi.rs": "4d4f8ccce059ad3fd35fedaa4b094930252cb615",
+    "src/file.rs": "d76166887bea0dc462dc1fec28fe70b1820d5095",
+    "src/kernels.rs": "3d3684f215f753a8c4ac26c3e48bd6531633c454",
+    "src/lib.rs": "1928d3049158f03fb7bf11316b6bd689fd520e86",
+    "src/lid/ffi.rs": "10804f66b676f3252448dc6c2235b66fd9039ec5",
+    "src/lid/gemm.rs": "41661ef2802f53588dac1a25635dc020cdecfa0d",
+    "src/lid/mod.rs": "9b950bfff36681bcf38ba99db072c9ab967539eb",
+    "src/model.rs": "d9b258861e0ffac110e8292eb1102e96e2417216",
+    "src/no_std_runtime.rs": "5ff1bd27becf34e61c227847e67ee68bc4b36775",
+    "src/onnx.rs": "6835a91c979cbbdaa8c4d21573bd27d5ddd08d4f",
+    "src/par.rs": "d76c87d8bf20d4d2eba91fb5dd18155aaff2ded6",
+    "src/pool.rs": "919ac62a427ff66c772b49bfcdb0d8f0532cdf85",
+    "src/session.rs": "21ba6570779dc511cde440abbad5007941c735fe",
+    "src/text.rs": "6359e554c5b568146d430256ee97fc419bdcf20a",
+    "src/tinypar.rs": "d4dd3a7f6eaea9dea96283702713bf1239bc37ac",
+    "src/vad.rs": "2acc62ea2a3d7727bbe1dcefd0de54e8db82f739",
+    "src/zapformer.rs": "7a54c7270b1f40f0f43ee1199f187bddc9e7bab5"
+  }
+}

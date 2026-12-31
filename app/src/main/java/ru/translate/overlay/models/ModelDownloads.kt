@@ -17,6 +17,7 @@ internal object ModelDownloads {
         val busy: Boolean = false,
         val label: String = "",
         val failed: Boolean = false,
+        val percent: Int = 0,
     )
 
     private val current = MutableStateFlow(Status())
@@ -30,7 +31,7 @@ internal object ModelDownloads {
         current.value = Status(plan, true, "Проверяю модели…")
         val job = scope.async(start = CoroutineStart.LAZY) {
             plan.download(store) { text, percent ->
-                current.value = Status(plan, true, "$text · $percent%")
+                current.value = Status(plan, true, "$text · $percent%", percent=percent)
             }
         }
         worker = job

@@ -41,6 +41,23 @@ class ModelStore internal constructor(
         root.mkdirs()
     }
 
+    internal val fastDir = File(root, "fastmt")
+    internal fun asset(path: String): InputStream? = openAsset(path)
+
+    // Короткоживущая опись только одного запуска, без переноса доверия
+    // между кнопкой подготовки и сеансом. Приватный каталог, один установщик.
+    private val checked = mutableMapOf<Entry, Long>()
+    private var reuse = false
+    internal fun forSession() = apply { checked.clear(); reuse = true }
+    internal suspend fun verified(entry: Entry): Boolean {
+        val file = File(root, entry.file)
+        if (!isDownloaded(entry)) return false
+        if (reuse && checked[entry] == file.lastModified()) return true
+        if (!sha256(file).equals(entry.sha256, true)) return false
+        if (reuse) checked[entry] = file.lastModified()
+        return true
+    }
+
     private val manifestFile = File(root, "manifest.json")
 
     private val offlineManifest: Map<String, Entry> by lazy {
@@ -122,8 +139,7 @@ class ModelStore internal constructor(
         // После отключения папки импортированные модели остаются доступны. На
         // устройстве мог сохраниться манифест другой версии из сетевой загрузки.
         val installed = offlineManifest.filter { (key, entry) ->
-            key in keys && key in cached && cached[key] != entry && isDownloaded(entry) &&
-                sha256(File(root, entry.file)).equals(entry.sha256, true)
+            key in keys && key in cached && cached[key] != entry && verified(entry)
         }
         val local = offlineManifest + cached + included + installed
         choose(candidates, local, included.keys)?.let { return@withContext it }
@@ -186,7 +202,7 @@ class ModelStore internal constructor(
         source: ExternalSource? = null,
     ) {
         val missing = entries.distinctBy { it.key }.filterNot { entry ->
-            isDownloaded(entry) && sha256(File(root, entry.file)).equals(entry.sha256, true)
+            verified(entry)
         }
         if (missing.isEmpty()) return
         val totalBytes = missing.sumOf { it.size }.coerceAtLeast(1)
@@ -214,19 +230,29 @@ class ModelStore internal constructor(
                 if (lastPercent != percent) onProgress(label, percent)
                 lastPercent = percent
             }
-            replaceChecked(File(root, entry.file)) { part ->
-                when {
+            val target = File(root, entry.file)
+            checked.keys.removeAll { it.file == entry.file }
+            replaceChecked(target) { part ->
+                val digest = when {
                     // Поток принадлежит источнику. Для ZIP он общий на несколько файлов.
-                    input != null -> copyToFile(input, part, entry, progress)
+                    input != null -> try {
+                        copyToFile(input, part, entry, progress)
+                    } catch (_: InvalidModel) {
+                        throw ExternalModelException("Размер файла ${entry.file} больше ожидаемого.")
+                    }
                     fromApk -> {
                         val asset = openAsset("offline/${entry.file}")
                             ?: error("Файл ${entry.file} отсутствует в APK")
-                        asset.use { copyToFile(it, part, onBytes = progress) }
+                        asset.use { copyToFile(it, part, entry, progress) }
                     }
-                    else -> (remote ?: ::fetchRemote)(entry.file, part, progress)
+                    remote != null -> {
+                        remote.invoke(entry.file, part, progress)
+                        sha256(part)
+                    }
+                    else -> fetchChecked(entry, part, progress)
                 }
                 currentCoroutineContext().ensureActive()
-                if (part.length() != entry.size || !sha256(part).equals(entry.sha256, true)) {
+                if (part.length() != entry.size || !digest.equals(entry.sha256, true)) {
                     if (input != null) throw ExternalModelException(
                         "Файл ${entry.file} повреждён или относится к другой версии моделей."
                     )
@@ -234,6 +260,7 @@ class ModelStore internal constructor(
                     throw InvalidModel(entry.file)
                 }
             }
+            if (reuse) checked[entry] = target.lastModified()
             done += entry.size
         }
 
@@ -294,7 +321,7 @@ class ModelStore internal constructor(
         val marker = File(target, ".unpacked")
         val archive = File(root, entry.file)
         require(archive.isFile) { "Архив ${entry.file} не скачан" }
-        val archiveHash = sha256(archive)
+        val archiveHash = if (reuse && checked[entry] == archive.lastModified() && isDownloaded(entry)) entry.sha256.lowercase() else sha256(archive)
         if (marker.isFile && marker.readText() == archiveHash) return@withContext unpackedPath(target)
 
         onProgress("Распаковка $dirName", 0)
@@ -346,6 +373,7 @@ class ModelStore internal constructor(
 
     /** Освобождает место: удаляет все скачанные модели. */
     fun deleteAll() {
+        checked.clear()
         root.listFiles()?.forEach { it.deleteRecursively() }
         root.mkdirs()
     }
@@ -389,7 +417,8 @@ class ModelStore internal constructor(
         target: File,
         expected: Entry? = null,
         onBytes: (Long) -> Unit,
-    ) {
+    ): String {
+        val hash = if (expected != null) MessageDigest.getInstance("SHA-256") else null
         target.outputStream().use { output ->
             val buffer = ByteArray(64 * 1024)
             var written = 0L
@@ -403,13 +432,15 @@ class ModelStore internal constructor(
                 val read = input.read(buffer, 0, limit)
                 if (read < 0) break
                 if (expected != null && written + read > expected.size) {
-                    throw ExternalModelException("Размер файла ${expected.file} больше ожидаемого.")
+                    throw InvalidModel(expected.file)
                 }
+                hash?.update(buffer, 0, read)
                 output.write(buffer, 0, read)
                 written += read
                 onBytes(written)
             }
         }
+        return hash?.digest()?.joinToString("") { "%02x".format(it) }.orEmpty()
     }
 
     private val sources by lazy {
@@ -426,7 +457,16 @@ class ModelStore internal constructor(
         }
     }
 
-    private suspend fun fetchUrl(url: String, part: File, onBytes: (Long) -> Unit) {
+    private suspend fun fetchChecked(entry: Entry, part: File, onBytes: (Long) -> Unit): String {
+        var digest = ""
+        sources.fetch(entry.file) { url ->
+            onBytes(0L)
+            digest = fetchUrl(url, part, onBytes, entry)
+        }
+        return digest
+    }
+
+    private suspend fun fetchUrl(url: String, part: File, onBytes: (Long) -> Unit, entry: Entry? = null): String {
         var current = URL(url)
         var redirects = 0
         while (true) {
@@ -450,8 +490,7 @@ class ModelStore internal constructor(
                     continue
                 }
                 if (code != HttpURLConnection.HTTP_OK) throw IOException("HTTP $code при загрузке модели")
-                conn.inputStream.use { input -> copyToFile(input, part, onBytes = onBytes) }
-                break
+                return conn.inputStream.use { input -> copyToFile(input, part, entry, onBytes) }
             } finally {
                 conn.disconnect()
             }

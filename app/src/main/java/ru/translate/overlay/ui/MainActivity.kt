@@ -1,6 +1,22 @@
 package ru.translate.overlay.ui
 
 import android.Manifest
+import androidx.activity.compose.BackHandler
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.SystemBarStyle
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.graphics.Color
+import ru.translate.overlay.service.mainRequestInProgress
+import ru.translate.overlay.service.tileRequestInProgress
+import ru.translate.overlay.service.requestTranslatorTile
+import kotlin.math.roundToInt
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
@@ -14,29 +30,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
-import androidx.compose.material3.Text
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberCoroutineScope
@@ -78,9 +73,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle=SystemBarStyle.light(android.graphics.Color.TRANSPARENT,android.graphics.Color.TRANSPARENT),
+            navigationBarStyle=SystemBarStyle.light(android.graphics.Color.TRANSPARENT,android.graphics.Color.TRANSPARENT),
+        )
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
-                Scaffold { padding ->
+            MaterialTheme(colorScheme = SoftTheme) {
+                Scaffold(modifier=Modifier.background(PageFill),containerColor=Color.Transparent) { padding ->
                     MainScreen(Modifier.padding(padding))
                 }
             }
@@ -105,7 +104,7 @@ private fun MainScreen(modifier: Modifier = Modifier) {
 
     // Настройки читаются синхронно, поэтому держим их копию в состоянии Compose.
     var sourceLang by remember { mutableStateOf(settings.sourceLang) }
-    var profile by remember { mutableStateOf(settings.profile) }
+    var profile by remember { mutableStateOf(settings.profile.forLanguage(settings.sourceLang)) }
     var chunkSize by remember { mutableStateOf(settings.chunkSize) }
     var mtBackend by remember { mutableStateOf(settings.mtBackend) }
     var denoise by remember { mutableStateOf(settings.denoise) }
@@ -114,6 +113,8 @@ private fun MainScreen(modifier: Modifier = Modifier) {
     var mergeFragments by remember { mutableStateOf(settings.mergeFragments) }
     var speakerLabels by remember { mutableStateOf(settings.speakerLabels) }
     var showSource by remember { mutableStateOf(settings.showSourceText) }
+    var saveLast by remember { mutableStateOf(settings.saveLast) }
+    var glossary by remember { mutableStateOf(settings.gameGlossary) }
     var thermalThrottle by remember { mutableStateOf(settings.thermalThrottle) }
     var fontSp by remember { mutableStateOf(settings.overlayFontSp) }
     var opacity by remember { mutableStateOf(settings.overlayOpacity) }
@@ -127,8 +128,8 @@ private fun MainScreen(modifier: Modifier = Modifier) {
     val download by ModelDownloads.status.collectAsState()
     val stage by SessionState.stage.collectAsState()
     val history by SessionState.history.collectAsState()
-    val skipped by SessionState.skipped.collectAsState()
-    val dropped by SessionState.dropped.collectAsState()
+    val losses by SessionState.losses.collectAsState()
+    val latency by SessionState.latency.collectAsState()
     val loadText by LoadProgress.text.collectAsState()
     val loadPercent by LoadProgress.percent.collectAsState()
     val partial by SessionState.partial.collectAsState()
@@ -141,7 +142,12 @@ private fun MainScreen(modifier: Modifier = Modifier) {
     var audioDenied by rememberSaveable { mutableStateOf(false) }
     var askedNotifications by rememberSaveable { mutableStateOf(false) }
 
-    val locked = running || requesting || deleting || download.busy
+    val tilePending by tileRequestInProgress.collectAsState()
+    val locked = running || requesting || deleting || download.busy || tilePending
+    DisposableEffect(requesting, deleting, picking) {
+        mainRequestInProgress.value=requesting || deleting || picking
+        onDispose { mainRequestInProgress.value=false }
+    }
 
     fun selectSource(uri: Uri?, isZip: Boolean) {
         picking = false
@@ -183,7 +189,7 @@ private fun MainScreen(modifier: Modifier = Modifier) {
         }
     }
 
-    LaunchedEffect(running, stage is Stage.Loading, deleting, download.busy) {
+    LaunchedEffect(running, stage is Stage.Loading, deleting, download.busy, store) {
         if (!deleting) diskUsage = withContext(Dispatchers.IO) { store.usedBytes() }
     }
 
@@ -264,467 +270,353 @@ private fun MainScreen(modifier: Modifier = Modifier) {
         else failStart("Android требует разрешение на микрофон для захвата звука приложений.")
     }
 
-    LazyColumn(
-        modifier = modifier
-            .fillMaxSize()
-            .padding(horizontal = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        item {
-            Spacer(Modifier.height(8.dp))
-            Text(
-                "Переводчик поверх",
-                fontSize = 24.sp,
-                fontWeight = FontWeight.Bold,
-            )
-            // Версия и коммит: по ним видно, что именно установлено, без
-            // копания в настройках Android.
-            Text(
-                "версия ${BuildConfig.VERSION_NAME} " +
-                    "(сборка ${BuildConfig.VERSION_CODE}, ${BuildConfig.GIT_SHA})",
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Text(
-                stage.label,
-                color = if (stage is Stage.Error) MaterialTheme.colorScheme.error
-                    else MaterialTheme.colorScheme.primary,
-            )
-            if (loadText.isNotEmpty() && stage is Stage.Loading) {
-                Text("$loadText — $loadPercent%", fontSize = 12.sp)
-            }
-            if (stage !is Stage.Loading && stage !is Stage.Stopping) {
-                Diagnostics(running)
-            }
-            if (partial.isNotBlank()) {
-                Text("Слышу: $partial", fontSize = 12.sp)
-            }
-            if (voiceEngine.isNotEmpty()) {
-                Text("Озвучка: $voiceEngine", fontSize = 12.sp)
-            }
-            if (speakerCount > 0) {
-                Text("Различено голосов: $speakerCount", fontSize = 12.sp)
-            }
-            if (speechLag > 0) {
-                Text("Озвучка отстаёт на $speechLag фраз", fontSize = 12.sp)
-            }
-            if (skipped > 0) {
-                Text(
-                    "Пропущено фраз: $skipped, из них по отставанию: $dropped",
-                    fontSize = 12.sp,
-                )
-            }
+    val screens=listOf("Главная","Модели","История","Настройки")
+    val activity=context as Activity
+    var page by rememberSaveable { mutableStateOf(
+        if (activity.intent?.action=="android.service.quicksettings.action.QS_TILE_PREFERENCES") 3 else 0
+    ) }
+    var query by rememberSaveable { mutableStateOf("") }
+    var tileText by rememberSaveable { mutableStateOf("") }
+    var confirmDelete by rememberSaveable { mutableStateOf(false) }
+    var confirmClear by rememberSaveable { mutableStateOf(false) }
+    val sessionLevel by SessionState.audioLevel.collectAsState()
+    val pages=rememberSaveableStateHolder()
+    BackHandler(enabled=page!=0) { page=0 }
+    fun begin() {
+        if (running) { TranslateService.stop(context, immediately = stage is Stage.Stopping); return }
+        if (locked || picking || tileRequestInProgress.value || SessionState.stage.value.let { it !is Stage.Idle && it !is Stage.Error }) return
+        sourceError=null
+        ModelDownloads.clearStatus()
+        requesting=true
+        audioDenied=false
+        if(hasAudioPermission(context)) requestOverlay()
+        else requestStep { audioLauncher.launch(Manifest.permission.RECORD_AUDIO) }
+    }
+    fun addTile() {
+        requestTranslatorTile(activity) { message ->
+            tileText=message
+            android.widget.Toast.makeText(context,message,android.widget.Toast.LENGTH_LONG).show()
         }
+    }
 
-        item {
-            if (running) {
-                OutlinedButton(
-                    enabled = stage !is Stage.Stopping,
-                    onClick = { TranslateService.stop(context) },
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text("Остановить") }
-            } else {
-                Button(
-                    enabled = !locked && !picking,
-                    onClick = {
-                        sourceError = null
-                        ModelDownloads.clearStatus()
-                        requesting = true
-                        audioDenied = false
-                        if (hasAudioPermission(context)) requestOverlay()
-                        else requestStep { audioLauncher.launch(Manifest.permission.RECORD_AUDIO) }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        when {
-                            requesting -> "Ожидаю разрешения…"
-                            stage is Stage.Error -> "Повторить запуск"
-                            else -> "Запустить сессию"
-                        }
-                    )
-                }
-
-                ModelSourcePicker(
-                    source = source,
-                    zip = zip,
-                    enabled = !locked && !picking,
-                    error = sourceError,
-                    approxMb = plan.approxMb,
-                    onFolder = { pickSource(false) },
-                    onZip = { pickSource(true) },
-                    onDisconnect = { selectSource(null, false) },
-                )
-                if (download.busy) {
-                    Text(download.label, fontSize = 12.sp)
-                    OutlinedButton(onClick = { ModelDownloads.cancel() }) { Text("Отменить подготовку") }
-                } else {
-                    val failed = download.plan == plan && download.failed
-                    if (plan.needsMlKit) {
-                        Text(
-                            "ML Kit отдельно скачивает языковой пакет Google. Для работы без " +
-                                "сети выберите «Точный» в разделе «Модель перевода».",
-                            fontSize = 12.sp,
-                        )
-                    }
-                    if (download.plan == plan) {
-                        Text(
-                            download.label,
-                            color = if (failed) MaterialTheme.colorScheme.error
-                                else MaterialTheme.colorScheme.primary,
-                            fontSize = 12.sp,
-                        )
-                    }
-                    if (failed) {
-                        Text(
-                            if (source != null) {
-                                "Если набор неполный или недоступен, выберите другой либо " +
-                                    "нажмите «Отключить» для загрузки с GitHub."
-                            } else {
-                                "Без сети выберите папку или ZIP с моделями для текущих настроек."
-                            },
-                            fontSize = 12.sp,
-                        )
-                    }
-                    OutlinedButton(
-                        enabled = !locked && !picking,
-                        onClick = {
-                            sourceError = null
-                            if (SessionState.stage.value is Stage.Error) SessionState.setStage(Stage.Idle)
-                            ModelDownloads.start(plan, store)
-                        },
-                    ) { Text(if (failed) "Повторить подготовку" else "Подготовить модели заранее") }
-                }
-                if (!hasAudioPermission(context)) {
-                    Text(
-                        "Android запросит доступ к микрофону. Переводчик слушает только " +
-                            "звук приложений, без записи с микрофона.",
-                        fontSize = 12.sp,
-                    )
-                    if (audioDenied) {
-                        OutlinedButton(onClick = {
-                            requestStep {
-                                context.startActivity(
-                                    Intent(
-                                        AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                        Uri.parse("package:${context.packageName}"),
-                                    )
-                                )
-                            }
-                        }) { Text("Открыть настройки разрешений") }
-                    }
-                }
-                if (!canDrawOverlays(context)) {
-                    Text(
-                        "Для субтитров разрешите показ поверх других приложений.",
-                        fontSize = 12.sp,
-                    )
-                }
-            }
-        }
-
-        item {
-            SectionTitle("Режим перевода")
-            ChipRow(
-                options = listOf(false, true),
-                selected = tts,
-                label = { if (it) "С озвучкой" else "Только субтитры" },
-                onSelect = {
-                    tts = it
-                    settings.tts = it
-                    SessionState.notifySpeechSettingsChanged()
-                },
-            )
-            if (running) {
-                Text(
-                    "Звук можно выключить сразу. Для загрузки голоса запустите новую сессию.",
-                    fontSize = 12.sp,
-                )
-            }
-            CheckRow(
-                "В такт видео",
-                syncCaptions,
-                "Запоздавшие субтитры остаются в истории. Отключите, чтобы видеть все " +
-                    "готовые фразы по очереди, даже если они отстают от видео.",
-            ) {
-                syncCaptions = it
-                settings.syncCaptions = it
-                SessionState.notifyOverlaySettingsChanged()
-            }
-        }
-
-        item { HorizontalDivider() }
-
-        item {
-            SectionTitle("Исходный язык")
-            Text(
-                if (running) "Изменения языка, профиля и моделей вступят в силу со следующей сессии."
-                else "Выберите язык речи в видео. Перевод всегда на русский.",
-                fontSize = 12.sp,
-            )
-            ChipRow(
-                options = SourceLang.entries,
-                selected = sourceLang,
-                label = { it.title },
-                onSelect = { sourceLang = it; settings.sourceLang = it },
-            )
-            if (sourceLang == SourceLang.RU) {
-                Text(
-                    "Для русского перевод не нужен: будет просто транскрипция. " +
-                        "Модель перевода не загружается.",
-                    fontSize = 12.sp,
-                )
-            }
-        }
-
-        item {
-            SectionTitle("Скорость или качество")
-            ChipRow(
-                options = Profile.entries,
-                selected = profile,
-                label = { it.title },
-                onSelect = { profile = it; settings.profile = it },
-            )
-            Text(profile.subtitle, fontSize = 12.sp)
-            Text(
-                when (profile.asrMode) {
-                    AsrMode.STREAMING ->
-                        "Потоковая модель, около " +
-                            "${sourceLang.streamingModel(chunkSize).approxMb} МБ" +
-                            if (sourceLang.streamingModel(chunkSize).hasPunctuation) {
-                                ", со знаками препинания"
-                            } else {
-                                ", без знаков препинания"
-                            }
-
-                    AsrMode.OFFLINE ->
-                        "${profile.asrModel.title}, около " +
-                            "${profile.asrModel.approxMb} МБ"
-                },
-                fontSize = 12.sp,
-            )
-        }
-
-        if (profile.asrMode == AsrMode.STREAMING &&
-            (sourceLang == SourceLang.EN || sourceLang == SourceLang.ZH)
-        ) {
-            item {
-                SectionTitle("Задержка против точности распознавания")
-                ChipRow(
-                    options = ChunkSize.entries,
-                    selected = chunkSize,
-                    label = { it.title },
-                    onSelect = { chunkSize = it; settings.chunkSize = it },
-                )
-                Text(chunkSize.subtitle, fontSize = 12.sp)
-            }
-        }
-
-        if (sourceLang != SourceLang.RU) {
-            item {
-                SectionTitle("Модель перевода")
-                ChipRow(
-                    options = MtBackend.entries,
-                    selected = mtBackend,
-                    label = { it.title },
-                    onSelect = { mtBackend = it; settings.mtBackend = it },
-                )
-                Text(mtBackend.subtitle, fontSize = 12.sp)
-                if (mtBackend == MtBackend.OPUS_MT) {
-                    Text(
-                        "Число вариантов перевода: $beams. Чем меньше, тем быстрее перевод.",
-                        fontSize = 12.sp,
-                    )
-                    Slider(
-                        value = beams.toFloat(),
-                        valueRange = 1f..6f,
-                        steps = 4,
-                        onValueChange = {
-                            beams = it.toInt()
-                            settings.beams = beams
-                        },
-                    )
-                }
-                if (mtBackend == MtBackend.OPUS_MT && sourceLang == SourceLang.ZH) {
-                    Text(
-                        "Для китайского прямой модели нет, перевод идёт zh→en→ru. " +
-                            "Смысл может теряться на посреднике.",
-                        fontSize = 12.sp,
-                    )
-                }
-            }
-        }
-
-        item {
-            SectionTitle("Оверлей")
-            Text("Размер шрифта: ${fontSp.toInt()} sp", fontSize = 12.sp)
-            Slider(
-                value = fontSp,
-                valueRange = 12f..30f,
-                onValueChange = {
-                    fontSp = it
-                    settings.overlayFontSp = it
-                    SessionState.notifyOverlaySettingsChanged()
-                },
-            )
-            Text("Плотность фона: ${(opacity * 100).toInt()}%", fontSize = 12.sp)
-            Slider(
-                value = opacity,
-                valueRange = 0f..1f,
-                onValueChange = {
-                    opacity = it
-                    settings.overlayOpacity = it
-                    SessionState.notifyOverlaySettingsChanged()
-                },
-            )
-            CheckRow("Показывать исходный текст", showSource) {
-                showSource = it
-                settings.showSourceText = it
-                SessionState.notifyOverlaySettingsChanged()
-            }
-        }
-
-        item {
-            SectionTitle("Дополнительно")
-            if (running) Text("Настройки моделей и голоса — со следующей сессии.", fontSize = 12.sp)
-            CheckRow(
-                "Различать голоса",
-                speakerLabels,
-                "Помечает реплики «Голос 1», «Голос 2» и красит их по говорящему. " +
-                    "Модель 28 МБ. Короткие реплики остаются без метки: на них " +
-                    "определение ненадёжно.",
-            ) { speakerLabels = it; settings.speakerLabels = it }
-
-            CheckRow(
-                "Склеивать обрывки фраз",
-                mergeFragments,
-                "Ждать продолжение до 1,2 с, чтобы сохранить смысл фразы.",
-            ) { mergeFragments = it; settings.mergeFragments = it }
-
-            if (profile.asrMode == AsrMode.OFFLINE) {
-                CheckRow(
-                    "Шумоподавление GTCRN",
-                    denoise == DenoiseMode.GTCRN,
-                    "Может помочь на фоне равномерного шума.",
-                ) {
-                    denoise = if (it) DenoiseMode.GTCRN else DenoiseMode.OFF
-                    settings.denoise = denoise
-                }
-
-                if (sourceLang.supportsPunctuationModel) {
-                    CheckRow(
-                        "Восстановление пунктуации",
-                        punctuation,
-                        "Дополнительная модель для Whisper, около 65 МБ.",
-                    ) { punctuation = it; settings.punctuation = it }
-                }
-            }
-
-            if (tts) {
-                Text("Голос", fontSize = 13.sp)
-                ChipRow(
-                    options = Voice.entries,
-                    selected = voice,
-                    label = { it.title },
-                    onSelect = { voice = it; settings.voice = it },
-                )
-                Text(voice.subtitle, fontSize = 11.sp)
-                if (voice.modelId != null) {
-                    Text("Размер голоса около ${voice.approxMb} МБ", fontSize = 11.sp)
-                }
-                Text(
-                    "Скорость чтения: ${"%.2f".format(speechSpeed)}×",
-                    fontSize = 12.sp,
-                )
-                Slider(
-                    value = speechSpeed,
-                    valueRange = 0.7f..1.6f,
-                    onValueChange = { speechSpeed = it; settings.speechSpeed = it },
-                )
-
-                Text("Глубина очереди озвучки: $speechQueueDepth фраз", fontSize = 12.sp)
-                Text(
-                    "Чем больше очередь, тем меньше пропусков и сильнее отставание.",
-                    fontSize = 11.sp,
-                )
-                Slider(
-                    value = speechQueueDepth.toFloat(),
-                    valueRange = 1f..12f,
-                    steps = 10,
-                    onValueChange = {
-                        speechQueueDepth = it.toInt()
-                        settings.speechQueueDepth = speechQueueDepth
-                    },
-                )
-
-                CheckRow(
-                    "Не слушать во время озвучки",
-                    muteWhileSpeaking,
-                    "Нужно только если на вашей прошивке приложение всё равно " +
-                        "слышит собственный голос.",
-                ) { muteWhileSpeaking = it; settings.muteWhileSpeaking = it }
-            }
-
-            CheckRow(
-                "Снижать нагрузку при нагреве",
-                thermalThrottle,
-            ) { thermalThrottle = it; settings.thermalThrottle = it }
-        }
-
-        item {
-            SectionTitle("Модели")
-            Text(
-                diskUsage?.let { "Занято на диске: ${it / 1_000_000} МБ" } ?: "Подсчёт размера…",
-                fontSize = 12.sp,
-            )
-            OutlinedButton(
-                enabled = !locked && !picking,
-                onClick = {
+    if(confirmDelete || confirmClear) {
+        val models=confirmDelete
+        fun close() { confirmDelete=false; confirmClear=false }
+        AlertDialog(onDismissRequest={ close() },title={Text(if(models)"Удалить модели?" else "Очистить историю?")},
+            text={Text(if(models)"Исходный архив и папка останутся на месте. Для следующего запуска придётся снова подготовить модели."
+                else "Все переведённые фразы исчезнут из истории.")},
+            dismissButton={TextButton(onClick={close()}){Text("Отмена")}},
+            confirmButton={TextButton(enabled=!models || (!locked && !picking),onClick={
+                close()
+                if(!models) SessionState.clearHistory()
+                else if(!locked && !picking) {
                     ModelDownloads.clearStatus()
-                    deleting = true
+                    deleting=true
                     screenScope.launch {
-                        try {
-                            withContext(Dispatchers.IO) { store.deleteAll() }
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            failStart("Не удалось удалить модели")
-                        } finally {
-                            deleting = false
+                        try { withContext(Dispatchers.IO){store.deleteAll()} }
+                        catch(e:CancellationException){throw e}
+                        catch(e:Exception){sourceError="Не удалось удалить модели"}
+                        finally{deleting=false}
+                    }
+                }
+            }){Text(if(models)"Удалить" else "Очистить")}})
+    }
+    val cardError=(stage as? Stage.Error)?.message
+    val inProgress=stage is Stage.Loading || download.busy
+    val percent=when {
+        stage is Stage.Loading -> loadPercent
+        download.busy -> download.percent
+        running -> sessionLevel
+        else -> 0
+    }.coerceIn(0,100)
+    val status=when {
+        stage is Stage.Stopping -> "Завершение"
+        inProgress -> "Подготовка"
+        tilePending || requesting -> "Доступ"
+        cardError!=null -> "Ошибка"
+        running -> "В эфире"
+        else -> "Ожидание"
+    }
+
+    Column(modifier.fillMaxSize(),horizontalAlignment=Alignment.CenterHorizontally) {
+        Column(Modifier.widthIn(max=620.dp).fillMaxWidth().padding(horizontal=21.dp).padding(top=18.dp,bottom=8.dp),
+            verticalArrangement=Arrangement.spacedBy(20.dp)) {
+            Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)) {
+                Box(Modifier.size(42.dp).relief(14.dp),contentAlignment=Alignment.Center) {
+                    IconLine(Glyph.Wave,Ink,24.dp)
+                    Box(Modifier.align(Alignment.TopEnd).padding(5.dp).size(7.dp).background(Orange,CircleShape))
+                }
+                Column(Modifier.weight(1f)) {
+                    Text("ПЕРЕВОДЧИК",color=Ink,fontSize=18.sp,lineHeight=22.sp,letterSpacing=.15.sp,fontWeight=FontWeight.Black)
+                    Text("Поверх видео · ${BuildConfig.VERSION_NAME.substringBefore('-')}",color=Muted,fontSize=12.sp,lineHeight=16.sp)
+                }
+                Row(Modifier.relief(22.dp,depth=.68f).padding(horizontal=10.dp,vertical=8.dp),
+                    verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+                    Box(Modifier.size(7.dp).background(if(running || inProgress || cardError!=null)Orange else Muted,CircleShape))
+                    Text(status,fontSize=11.sp,fontWeight=FontWeight.Bold,color=Ink,lineHeight=14.sp)
+                }
+            }
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(12.dp),verticalAlignment=Alignment.CenterVertically) {
+                SectionMenu(screens[page],screens,Modifier.weight(1f)){page=it}
+                listOf(Glyph.Models,Glyph.Clock,Glyph.Tune).forEachIndexed { index,icon ->
+                    SoftAction(screens[index+1],Modifier.size(48.dp),active=page==index+1,icon=icon,iconOnly=true) {
+                        page=if(page==index+1)0 else index+1
+                    }
+                }
+            }
+        }
+        pages.SaveableStateProvider(page) {
+            LazyColumn(Modifier.widthIn(max=620.dp).fillMaxSize(),contentPadding=PaddingValues(start=21.dp,end=21.dp,top=16.dp,bottom=36.dp),
+                verticalArrangement=Arrangement.spacedBy(20.dp)) {
+                if(page==0) {
+                    item {
+                        BoxWithConstraints(Modifier.fillMaxWidth()) {
+                            val stacked=maxWidth<310.dp || androidx.compose.ui.platform.LocalDensity.current.fontScale>1.17f
+                            val dial: @Composable (Modifier)->Unit = { mod ->
+                                Gauge(percent,if(inProgress)"Загрузка" else "Сигнал",if(inProgress)Glyph.Save else Glyph.Wave,mod)
+                            }
+                            val session: @Composable ()->Unit = {
+                                Column(Modifier.fillMaxWidth().relief(20.dp).padding(14.dp),verticalArrangement=Arrangement.spacedBy(11.dp)) {
+                                    Kicker("Язык речи")
+                                    SectionMenu(sourceLang.title,SourceLang.entries.map { it.title }) {
+                                        sourceLang=SourceLang.entries[it]
+                                        profile=profile.forLanguage(sourceLang)
+                                        settings.profile=profile
+                                        settings.sourceLang=sourceLang
+                                    }
+                                    Text(if(sourceLang==SourceLang.RU)"Только расшифровка" else "→  Русский",
+                                        color=Muted,fontSize=13.sp,lineHeight=17.sp,fontWeight=FontWeight.SemiBold)
+                                    SoftAction(if(stage is Stage.Stopping)"Отменить" else if(running)"Остановить" else if(requesting)"Доступ…" else if(cardError!=null)"Повторить" else "Запустить",
+                                        Modifier.fillMaxWidth(),active=true,enabled=running || (!locked && !picking),
+                                        icon=if(running)Glyph.Stop else Glyph.Play,onClick={begin()})
+                                }
+                            }
+                            if(stacked) Column(verticalArrangement=Arrangement.spacedBy(16.dp),horizontalAlignment=Alignment.CenterHorizontally) {
+                                dial(Modifier.width(155.dp));session()
+                            } else Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(18.dp)) {
+                                dial(Modifier.width((this@BoxWithConstraints.maxWidth*.425f).coerceAtMost(196.dp)))
+                                Box(Modifier.weight(1f)){session()}
+                            }
                         }
                     }
-                },
-            ) { Text("Удалить модели из каталога приложения") }
-        }
-
-        item {
-            SectionTitle("История")
-            if (history.isEmpty()) {
-                Text("Пока пусто.", fontSize = 12.sp)
-            } else {
-                OutlinedButton(onClick = { SessionState.clearHistory() }) {
-                    Text("Очистить")
-                }
-            }
-        }
-
-        items(history.asReversed()) { phrase ->
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(12.dp)) {
-                    Text(phrase.translatedText)
-                    if (phrase.sourceText != phrase.translatedText) {
-                        Text(
-                            phrase.sourceText,
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                    if(running || inProgress || cardError!=null || audioDenied || download.failed) item {
+                        Panel {
+                            if(running || cardError!=null) Text(stage.label,color=if(cardError!=null) Accent else Ink,fontWeight=FontWeight.Bold)
+                            if(inProgress) Hint(if(download.busy) download.label else loadText)
+                            if(download.failed) Hint(download.label,true)
+                            if(partial.isNotBlank()) Hint(partial)
+                            Diagnostics(running)
+                            if(running && saveLast && stage !is Stage.Stopping) {
+                                SoftAction("Остановить сразу", Modifier.fillMaxWidth(), compact=true) {
+                                    TranslateService.stop(context, immediately=true)
+                                }
+                            }
+                            if(audioDenied) SoftAction("Настройки разрешений",Modifier.fillMaxWidth()) {
+                                requestStep { context.startActivity(Intent(AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    Uri.parse("package:${context.packageName}"))) }
+                            }
+                            if(cardError!=null || download.busy || download.failed) SoftAction("Перейти к моделям",Modifier.fillMaxWidth()){page=1}
+                        }
                     }
-                    Text(phrase.timings.summary(), fontSize = 10.sp)
+                    item {
+                        Panel {
+                            Kicker("Режим просмотра")
+                            CheckRow("Озвучка",tts,icon=Glyph.Voice) {
+                                tts=it;settings.tts=it;SessionState.notifySpeechSettingsChanged()
+                            }
+                            CheckRow("В такт видео",syncCaptions,
+                                hint=if(!syncCaptions) "После перезапуска при отставании в памяти останется до 32 с звука." else null,
+                                icon=Glyph.Clock) {
+                                syncCaptions=it;settings.syncCaptions=it;SessionState.notifyOverlaySettingsChanged()
+                            }
+                            CheckRow("Показать оригинал",showSource,icon=Glyph.Captions) {
+                                showSource=it;settings.showSourceText=it;SessionState.notifyOverlaySettingsChanged()
+                            }
+                            if(running && tts && voiceEngine.isNotEmpty()) Hint("Озвучка · $voiceEngine")
+                        }
+                    }
+                    item {
+                        SoftAction("Добавить в шторку",Modifier.fillMaxWidth(),icon=Glyph.Quick){addTile()}
+                        if(tileText.isNotBlank()) { Spacer(Modifier.height(10.dp));Hint(tileText) }
+                    }
+                    item {
+                        Column(Modifier.padding(horizontal=4.dp)) {
+                            SoftSlider("Размер субтитров","${fontSp.roundToInt()} sp",fontSp,12f..30f) {
+                                fontSp=it;settings.overlayFontSp=it;SessionState.notifyOverlaySettingsChanged()
+                            }
+                            SoftSlider("Плотность фона","${(opacity*100).roundToInt()}%",opacity,0f..1f) {
+                                opacity=it;settings.overlayOpacity=it;SessionState.notifyOverlaySettingsChanged()
+                            }
+                        }
+                    }
+                    item {
+                        Panel {
+                            Kicker("Модели на устройстве")
+                            if(plan.tiny) Hint("TinyASR уже в приложении. Ниже указан объём дополнительных моделей.")
+                            Hint("${profile.title} · "+(if(sourceLang.needsTranslation)mtBackend.title else "Без перевода")+
+                                " · около ${plan.approxMb} МБ")
+                            Row(horizontalArrangement=Arrangement.spacedBy(12.dp)) {
+                                SoftAction("Выбрать ZIP",Modifier.weight(1f),enabled=!locked && !picking,compact=true){
+                                    page=1;pickSource(true)
+                                }
+                                SoftAction("Все модели",Modifier.weight(1f),compact=true){page=1}
+                            }
+                            if(!hasAudioPermission(context)) Hint("Android запросит доступ к микрофону для захвата звука приложений. Звук с микрофона не записывается.")
+                            if(!canDrawOverlays(context)) Hint("Для субтитров разрешите показ поверх приложений.")
+                            if(running) Hint("Новый язык и профиль применятся со следующего запуска.")
+                        }
+                    }
                 }
+                if(page==1) {
+                    item {
+                        Panel {
+                            Kicker("Источник моделей")
+                            ModelSourcePicker(source,zip,!locked && !picking,sourceError,plan.approxMb,plan.tiny,
+                                {pickSource(false)},{pickSource(true)},{selectSource(null,false)})
+                        }
+                    }
+                    item {
+                        Panel {
+                            Kicker("Подготовка")
+                            if(plan.tiny) Hint("TinyASR · встроенное распознавание. При первом запуске потребуется ещё 41 МБ для распаковки.")
+                            Text("${sourceLang.title} · ${profile.title}",fontWeight=FontWeight.SemiBold)
+                            if(plan.opusCandidates.isNotEmpty()) Hint("Быстрый Opus-MT использует ещё до 93 МБ на языковую пару. Если места мало, останется обычный режим.")
+                            if(plan.needsMlKit) Hint("ML Kit загружает отдельный пакет Google. Для автономного перевода выберите Opus-MT.")
+                            if(download.busy || download.plan==plan) Hint(download.label,download.failed)
+                            if(download.busy) SoftAction("Отменить подготовку",Modifier.fillMaxWidth()){ModelDownloads.cancel()}
+                            else SoftAction("Подготовить модели заранее",Modifier.fillMaxWidth(),active=true,enabled=!locked && !picking) {
+                                sourceError=null
+                                if(SessionState.stage.value is Stage.Error) SessionState.setStage(Stage.Idle)
+                                ModelDownloads.start(plan,store)
+                            }
+                            Hint("При запуске переводчик использует только файлы выбранного профиля.")
+                        }
+                    }
+                    item {
+                        Panel {
+                            Kicker("Хранилище")
+                            Hint(diskUsage?.let { "Дополнительные модели · ${it/1_000_000} МБ" } ?: "Подсчёт размера…")
+                            SoftAction(if(deleting)"Удаление…" else "Удалить дополнительные модели",Modifier.fillMaxWidth(),
+                                enabled=!locked && !picking && (diskUsage ?: 0)>0) { confirmDelete=true }
+                        }
+                    }
+                }
+                if(page==2) {
+                    item {
+                        Column(verticalArrangement=Arrangement.spacedBy(12.dp)) {
+                            Kicker("История · ${history.size}")
+                            if(history.isEmpty()) Panel { Hint("Здесь появятся переведённые фразы. История хранится в памяти приложения.") }
+                            else {
+                                OutlinedTextField(value=query,onValueChange={query=it},modifier=Modifier.fillMaxWidth().relief(23.dp,inset=true),
+                                    placeholder={Hint("Поиск по фразам")},leadingIcon={IconLine(Glyph.Search)},singleLine=true,
+                                    shape=RoundedCornerShape(23.dp),colors=OutlinedTextFieldDefaults.colors(
+                                        unfocusedBorderColor=Color.Transparent,focusedBorderColor=Orange))
+                                Row(horizontalArrangement=Arrangement.spacedBy(12.dp)) {
+                                    SoftAction("Очистить",Modifier.weight(1f),compact=true){confirmClear=true}
+                                    SoftAction("На главную",Modifier.weight(1f),compact=true,icon=Glyph.Home){page=0}
+                                }
+                            }
+                        }
+                    }
+                    val found=history.asReversed().filter { query.isBlank() || it.translatedText.contains(query,true) || it.sourceText.contains(query,true) }
+                    if(found.isEmpty() && history.isNotEmpty()) item { Hint("Совпадений нет") }
+                    items(found) { phrase ->
+                        Panel {
+                            if(phrase.speaker!=null) Kicker(phrase.speaker)
+                            SelectionContainer { Text(phrase.translatedText,fontWeight=FontWeight.SemiBold) }
+                            if(phrase.sourceText!=phrase.translatedText) SelectionContainer { Hint(phrase.sourceText) }
+                            phrase.warning?.let { Hint(it,true) }
+                            Hint(phrase.timings.summary())
+                        }
+                    }
+                }
+                if(page==3) {
+                    item { Panel {
+                        Kicker("Распознавание")
+                        if(running) Hint("Изменения профиля, голоса и моделей применятся со следующего запуска.")
+                        Chips(Profile.entries.filter { it.supports(sourceLang) },profile,{it.title}){profile=it;settings.profile=it}
+                        Hint(profile.subtitle)
+                        if(plan.tiny) {
+                            Hint(if(sourceLang==SourceLang.EN)
+                                "Русский перевод выполнит выбранная ниже модель. Для неё нужны отдельные файлы."
+                                else "Для расшифровки без дополнительных файлов отключите различение голосов и озвучку.")
+                        }
+                        if(!plan.tiny && profile.asrMode==AsrMode.STREAMING && sourceLang in listOf(SourceLang.EN,SourceLang.ZH)) {
+                            Kicker("Окно распознавания")
+                            Chips(ChunkSize.entries,chunkSize,{if(it==ChunkSize.ACCURATE)"960 мс" else "160 мс"}){chunkSize=it;settings.chunkSize=it}
+                            Hint(chunkSize.subtitle)
+                        }
+                        if(profile.asrMode==AsrMode.OFFLINE) {
+                            CheckRow("Шумоподавление GTCRN",denoise==DenoiseMode.GTCRN,"Для постоянного фонового шума") {
+                                denoise=if(it)DenoiseMode.GTCRN else DenoiseMode.OFF;settings.denoise=denoise
+                            }
+                            if(sourceLang.supportsPunctuationModel) CheckRow("Пунктуация",punctuation,"Дополнительная модель для Whisper") {
+                                punctuation=it;settings.punctuation=it
+                            }
+                        }
+                    } }
+                    if(sourceLang.needsTranslation) item { Panel {
+                        Kicker("Модель перевода")
+                        Chips(MtBackend.entries,mtBackend,{if(it==MtBackend.OPUS_MT)"Opus-MT" else "ML Kit"}){mtBackend=it;settings.mtBackend=it}
+                        Hint(mtBackend.subtitle)
+                        if(sourceLang==SourceLang.EN) CheckRow("Игровой словарь",glossary,
+                            "Подсказки для игровых терминов со следующего запуска.") {
+                            glossary=it;settings.gameGlossary=it
+                        }
+                        if(mtBackend==MtBackend.OPUS_MT) {
+                            SoftSlider("Число вариантов перевода",beams.toString(),beams.toFloat(),1f..6f,4) {
+                                beams=it.roundToInt();settings.beams=beams
+                            }
+                            if(sourceLang==SourceLang.ZH) Hint("Перевод с китайского идёт через английский.")
+                        }
+                    } }
+                    item { Panel {
+                        Kicker("Обработка речи")
+                        CheckRow("Различать голоса",speakerLabels,"Добавляет номера говорящих в субтитры.") {speakerLabels=it;settings.speakerLabels=it}
+                        if(!plan.tiny) CheckRow("Склеивать обрывки фраз",mergeFragments,"Ждать продолжение до 1,2 с.") {mergeFragments=it;settings.mergeFragments=it}
+                        CheckRow("Завершать последнюю фразу",saveLast,
+                            "Сразу прекратить захват и дать до 3,5 с на запись остатка в историю.") {
+                            saveLast=it;settings.saveLast=it
+                        }
+                        CheckRow("Снижать нагрузку",thermalThrottle,
+                            "При нагреве и отставании приостановить дополнительные этапы. При длительной перегрузке временно сократить поиск Opus-MT до двух вариантов.") {thermalThrottle=it;settings.thermalThrottle=it}
+                    } }
+                    item { Panel {
+                        Kicker("Чтение перевода")
+                        CheckRow("Озвучка",tts){tts=it;settings.tts=it;SessionState.notifySpeechSettingsChanged()}
+                        if(tts) {
+                            Chips(Voice.entries,voice,{it.title}) { voice=it;settings.voice=it }
+                            Hint(voice.subtitle)
+                            SoftSlider("Скорость","%.2f×".format(speechSpeed),speechSpeed,.7f..1.6f) {speechSpeed=it;settings.speechSpeed=it}
+                            SoftSlider("Очередь фраз",speechQueueDepth.toString(),speechQueueDepth.toFloat(),1f..12f,10) {
+                                speechQueueDepth=it.roundToInt();settings.speechQueueDepth=speechQueueDepth
+                            }
+                            CheckRow("Не слушать во время озвучки",muteWhileSpeaking,"Только если переводчик слышит сам себя. Часть речи может пропасть.") {
+                                muteWhileSpeaking=it;settings.muteWhileSpeaking=it
+                            }
+                        }
+                    } }
+                    item { Panel {
+                        Kicker("Панель быстрого доступа")
+                        Hint("Плитка «Переводчик» запускает и останавливает сеанс. Android попросит подтвердить захват при каждом запуске.")
+                        SoftAction("Добавить в шторку",Modifier.fillMaxWidth(),active=true,icon=Glyph.Quick){addTile()}
+                        Hint(tileText.ifBlank { "Если кнопка недоступна, раскройте шторку, нажмите карандаш и добавьте «Переводчик» вручную." })
+                    } }
+                    item { Panel {
+                        Kicker("Диагностика")
+                        Diagnostics(running)
+                        Hint("Обнаружено голосов · $speakerCount")
+                        val report=losses.summary()
+                        Hint(if(report.isEmpty()) "Пропусков нет" else "Пропуски · $report",report.isNotEmpty())
+                        val stats=latency.summary()
+                        if(stats.isNotEmpty()) Hint(stats)
+                        if(speechLag>0) Hint("В очереди озвучки $speechLag")
+                        Hint("Версия ${BuildConfig.VERSION_NAME} · Сборка ${BuildConfig.VERSION_CODE} · ${BuildConfig.GIT_SHA}")
+                    } }
+                }
+                if(page!=0 && page!=2) item { SoftAction("На главную",Modifier.fillMaxWidth(),icon=Glyph.Home){page=0} }
             }
         }
-
-        item { Spacer(Modifier.height(24.dp)) }
     }
 }
 
@@ -757,48 +649,6 @@ private fun Diagnostics(running: Boolean) {
     }
     if (lostMs > 0) Text("Потери звука за сессию: $lostMs мс", fontSize = 12.sp)
     if (late > 0) Text("Запоздавших фраз в истории: $late", fontSize = 12.sp)
-}
-
-@Composable
-private fun SectionTitle(text: String) {
-    Text(text, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-}
-
-@Composable
-private fun <T> ChipRow(
-    options: List<T>,
-    selected: T,
-    label: (T) -> String,
-    onSelect: (T) -> Unit,
-) {
-    Row(
-        modifier = Modifier.horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        options.forEach { option ->
-            FilterChip(
-                selected = option == selected,
-                onClick = { onSelect(option) },
-                label = { Text(label(option), fontSize = 12.sp) },
-            )
-        }
-    }
-}
-
-@Composable
-private fun CheckRow(
-    title: String,
-    checked: Boolean,
-    hint: String? = null,
-    onChange: (Boolean) -> Unit,
-) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Checkbox(checked = checked, onCheckedChange = onChange)
-        Column {
-            Text(title, fontSize = 14.sp)
-            if (hint != null) Text(hint, fontSize = 11.sp)
-        }
-    }
 }
 
 private fun hasAudioPermission(context: Context): Boolean =

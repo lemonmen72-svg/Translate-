@@ -10,9 +10,14 @@ internal class AudioMonitor {
     private var nextUpdate = 0L
     private var peak = 0f
 
-    fun accept(sequence: Long, atMs: Long, rms: Float) {
+    // Поток распознавания учитывает переполнение очереди.
+    fun received(sequence: Long) {
         if (sequence > expected) SessionState.noteAudioLost((sequence - expected) * 32L)
         expected = sequence + 1
+    }
+
+    // Индикатор идёт по времени захвата, даже когда распознаватель занят.
+    fun captured(atMs: Long, rms: Float) {
         if (rms > 0.0001f || lastSound == null) lastSound = atMs
         peak = maxOf(peak, rms)
         if (atMs < nextUpdate) return

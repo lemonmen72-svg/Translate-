@@ -30,13 +30,18 @@ class Seq2SeqOnnx private constructor(
     private val env: OrtEnvironment,
     private val options: OrtSession.SessionOptions,
     private val encoder: OrtSession,
-    private val decoder: OrtSession,
+    private var decoder: OrtSession,
     private val tokenizer: SentencePieceUnigram,
     private val pieceToId: Map<String, Int>,
     private val idToPiece: Array<String>,
     private val meta: Meta,
     private val beams: Int,
+    private var fallbackPath: String?,
 ) : Closeable {
+
+    val accelerated: Boolean get() = fallbackPath != null
+    @Volatile private var beamLimit = beams
+    fun setBeamLimit(limit: Int) { beamLimit = limit.coerceIn(1, beams) }
 
     data class Meta(
         val padId: Int,
@@ -53,23 +58,31 @@ class Seq2SeqOnnx private constructor(
 
     fun translate(text: String): String = translate(text) {}
 
-    internal fun translate(text: String, checkActive: () -> Unit): String {
+    internal fun translate(text: String, checkActive: () -> Unit): String =
+        decode(text, checkActive).text
+
+    internal fun decode(text: String, checkActive: () -> Unit): Decoded {
         val pieces = tokenizer.encode(meta.sourcePrefix + text)
-        if (pieces.isEmpty()) return ""
+        if (pieces.isEmpty()) return Decoded("")
+        var truncated = false
+        val width = beamLimit
         val limit = meta.maxSourceTokens - if (meta.appendEosToSource) 1 else 0
         // Редкий случай длинного входа без пробелов. Не отбрасываем конец текста.
-        return pieces.chunked(limit).joinToString(" ") { chunk ->
+        val translation = pieces.chunked(limit).joinToString(" ") { chunk ->
             checkActive()
             val sourceIds = LongArray(chunk.size + if (meta.appendEosToSource) 1 else 0)
             for ((i, piece) in chunk.withIndex()) {
                 sourceIds[i] = (pieceToId[piece] ?: meta.unkId).toLong()
             }
             if (meta.appendEosToSource) sourceIds[chunk.size] = meta.eosId.toLong()
-            translateChunk(sourceIds, checkActive)
+            val result = translateChunk(sourceIds, width, checkActive)
+            truncated = truncated || result.truncated
+            result.text
         }
+        return Decoded(translation, truncated)
     }
 
-    private fun translateChunk(sourceIds: LongArray, checkActive: () -> Unit): String {
+    private fun translateChunk(sourceIds: LongArray, width: Int, checkActive: () -> Unit): Decoded {
         val sourceLen = sourceIds.size
         val (hiddenFlat, model) = tensor(sourceIds, 1, sourceLen.toLong()).use { ids ->
             tensor(LongArray(sourceLen) { 1L }, 1, sourceLen.toLong()).use { mask ->
@@ -83,7 +96,7 @@ class Seq2SeqOnnx private constructor(
             }
         }
 
-        val search = BeamSearch(meta.decoderStartId, meta.padId, meta.eosId, beams)
+        val search = BeamSearch(meta.decoderStartId, meta.padId, meta.eosId, width)
         var hiddenBatch: OnnxTensor? = null
         var maskBatch: OnnxTensor? = null
         var previousBatch = 0
@@ -115,10 +128,26 @@ class Seq2SeqOnnx private constructor(
                         "encoder_attention_mask" to checkNotNull(maskBatch),
                         "encoder_hidden_states" to checkNotNull(hiddenBatch),
                     )
-                    decoder.run(inputs).use { out ->
-                        val logits = out.get(0) as OnnxTensor
-                        val vocab = logits.info.shape.last().toInt()
-                        search.advance(logits.floatBuffer, vocab, stepLen * vocab)
+                    // При несовместимом ядре ORT повторяем тот же шаг с исходным
+                    // графом. До проверки формы состояние поиска не меняется.
+                    fun runStep() {
+                        decoder.run(inputs).use { out ->
+                            val logits = out.get(0) as OnnxTensor
+                            val shape = logits.info.shape
+                            val stride = outputStride(shape, batch, stepLen)
+                            search.advance(logits.floatBuffer, shape[2].toInt(), stride)
+                        }
+                    }
+                    try {
+                        runStep()
+                    } catch (error: Exception) {
+                        val path = fallbackPath ?: throw error
+                        checkActive()
+                        val original = env.createSession(path, options)
+                        runCatching { decoder.close() }
+                        decoder = original
+                        fallbackPath = null
+                        runStep()
                     }
                 }
             }
@@ -126,7 +155,8 @@ class Seq2SeqOnnx private constructor(
             runCatching { maskBatch?.close() }
             runCatching { hiddenBatch?.close() }
         }
-        return tokenizer.decodePieces(search.bestTokens().map { idToPiece.getOrElse(it) { "" } })
+        val text = tokenizer.decodePieces(search.bestTokens().map { idToPiece.getOrElse(it) { "" } })
+        return Decoded(text, search.truncated)
     }
 
     /** Повторяет скрытые состояния энкодера на все луки одним батчем. */
@@ -159,6 +189,14 @@ class Seq2SeqOnnx private constructor(
 
     companion object {
 
+        /** ONNX отдаёт [пакет, позиции, словарь]. В новом графе позиция одна. */
+        internal fun outputStride(shape: LongArray, batch: Int, stepLen: Int): Int {
+            require(shape.size == 3 && shape[0] == batch.toLong())
+            require(shape[1] == 1L || shape[1] == stepLen.toLong())
+            require(shape[2] in 1..Int.MAX_VALUE.toLong() / shape[1] / batch)
+            return (shape[1] * shape[2]).toInt()
+        }
+
         fun load(
             encoderPath: String,
             decoderPath: String,
@@ -167,6 +205,7 @@ class Seq2SeqOnnx private constructor(
             metaJson: String,
             numThreads: Int = 2,
             beams: Int = 4,
+            fastDecoderPath: String? = null,
         ): Seq2SeqOnnx {
             val env = OrtEnvironment.getEnvironment()
             val vocab = JSONObject(vocabJson)
@@ -202,10 +241,13 @@ class Seq2SeqOnnx private constructor(
                 options.setInterOpNumThreads(1)
                 options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
                 encoder = env.createSession(encoderPath, options)
-                decoder = env.createSession(decoderPath, options)
+                val fast = fastDecoderPath?.let {
+                    try { env.createSession(it, options) } catch (_: Exception) { null }
+                }
+                decoder = fast ?: env.createSession(decoderPath, options)
                 return Seq2SeqOnnx(
                     env, options, encoder, decoder, tokenizer, pieceToId, idToPiece, meta,
-                    beams.coerceIn(1, 8),
+                    beams.coerceIn(1, 8), if (fast == null) null else decoderPath,
                 )
             } catch (error: Throwable) {
                 runCatching { decoder?.close() }

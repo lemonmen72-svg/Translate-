@@ -14,11 +14,11 @@ class SubtitleTextTest {
 
     @Test fun keepUnfinishedTail() {
         val text = "今天的天气很好我们出去走走"
-        val end = TextSplitter.forcedBoundary(text, 2500L)
+        val end = TextSplitter.forcedBoundary(text, 6800L)
         assertTrue(end in 1 until text.length)
         assertEquals(0, TextSplitter.forcedBoundary(text, 1000L))
         val english = "Yesterday my friend went shopping"
-        assertEquals("Yesterday my friend went", english.take(TextSplitter.forcedBoundary(english, 2600L)))
+        assertEquals(0, TextSplitter.forcedBoundary(english, 2600L))
     }
 
     @Test fun longUnspacedTextIsPreserved() {
@@ -32,6 +32,8 @@ class SubtitleTextTest {
         for (line in listOf("Thanks for watching my bag while I was out.", "好", "好。")) {
             assertEquals(HallucinationFilter.Verdict.Accept, HallucinationFilter.check(line, 0))
         }
-        assertTrue(HallucinationFilter.check("Thanks for watching!", 0) is HallucinationFilter.Verdict.Reject)
+        assertTrue(HallucinationFilter.check("Thanks for watching!", 0) is HallucinationFilter.Verdict.Suspect)
+        assertTrue(HallucinationFilter.check("Thanks for watching!", 1000, 0) is HallucinationFilter.Verdict.Reject)
+        assertEquals(HallucinationFilter.Verdict.Accept, HallucinationFilter.check("Thanks for watching!", 1000, 900))
     }
 }

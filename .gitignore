@@ -2,6 +2,7 @@
 build/
 local.properties
 app/libs/*.aar
+app/src/main/assets/tinyasr/*.bin
 app/libs/*.jar
 out/
 .idea/

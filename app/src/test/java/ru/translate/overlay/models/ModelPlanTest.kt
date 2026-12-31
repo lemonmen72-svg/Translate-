@@ -79,6 +79,33 @@ class ModelPlanTest {
     }
 
     @Test
+    fun tinyEnglishKeepsTranslationWithoutExternalRecognizer() {
+        val small=plan.copy(profile=Profile.TINY_ASR, speakerLabels=false, tts=false)
+        assertTrue(small.tiny)
+        assertTrue(small.baseKeys.isEmpty())
+        assertEquals(5, small.opusCandidates.single().size)
+        assertEquals(144, small.approxMb)
+    }
+
+    @Test
+    fun tinyRussianCanRunWithNoAdditionalModels() {
+        val small=plan.copy(profile=Profile.TINY_ASR, lang=SourceLang.RU, speakerLabels=false, tts=false)
+        assertTrue(small.tiny)
+        assertTrue(small.baseKeys.isEmpty())
+        assertTrue(small.opusCandidates.isEmpty())
+        assertEquals(0, small.approxMb)
+        assertFalse(small.needsMlKit)
+    }
+
+    @Test
+    fun unsupportedTinyLanguageReturnsToStreaming() {
+        for (lang in listOf(SourceLang.JA, SourceLang.ZH)) {
+            assertEquals(Profile.SYNC, Profile.TINY_ASR.forLanguage(lang))
+            assertFalse(plan.copy(profile=Profile.TINY_ASR,lang=lang).tiny)
+        }
+    }
+
+    @Test
     fun japaneseOfflineHasNoEnglishPunctuationModel() {
         val ja = plan.copy(lang = SourceLang.JA, profile = Profile.ACCURATE, voice = Voice.DMITRI)
         assertTrue("whisper-small.encoder" in ja.baseKeys)

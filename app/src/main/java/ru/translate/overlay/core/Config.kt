@@ -121,6 +121,15 @@ enum class Profile(
         maxSpeechSec = 8f,
         asrThreads = 3,
     ),
+    TINY_ASR(
+        title = "TinyASR",
+        subtitle = "Экспериментальный. Встроенное распознавание английской и русской речи. Сначала появляется черновик, затем готовая фраза.",
+        asrMode = AsrMode.STREAMING,
+        asrModel = AsrModel.WHISPER_TINY,
+        endpointSilenceSec = 0.6f,
+        maxSpeechSec = 8f,
+        asrThreads = 1,
+    ),
     ACCURATE(
         title = "Точный",
         subtitle = "Whisper small, ждёт конца фразы. Медленнее, но точнее на шуме",
@@ -138,7 +147,10 @@ enum class Profile(
         endpointSilenceSec = 0.4f,
         maxSpeechSec = 5f,
         asrThreads = 3,
-    ),
+    );
+
+    fun supports(lang: SourceLang) = this != TINY_ASR || lang == SourceLang.EN || lang == SourceLang.RU
+    fun forLanguage(lang: SourceLang) = if (supports(lang)) this else SYNC
 }
 
 /** Модели офлайн-распознавания. */

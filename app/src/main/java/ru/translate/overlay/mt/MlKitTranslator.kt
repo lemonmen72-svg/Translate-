@@ -19,7 +19,10 @@ import kotlin.coroutines.resumeWithException
  *    ровно та слабость, за которую ТЗ критиковало универсальные модели.
  *    Кому важнее точность, чем скорость, — бэкенд [OpusMtTranslator].
  */
-class MlKitTranslator(private val source: SourceLang) : Translator {
+class MlKitTranslator(
+    private val source: SourceLang,
+    private val gameGlossary: Boolean = false,
+) : Translator {
 
     private val client = Translation.getClient(
         TranslatorOptions.Builder()
@@ -36,9 +39,9 @@ class MlKitTranslator(private val source: SourceLang) : Translator {
     }
 
     override suspend fun translate(text: String): MtResult {
-        val started = System.nanoTime()
-        val out = client.translate(text).await()
-        return MtResult(out.trim(), (System.nanoTime() - started) / 1_000_000)
+        return TranslationQuality.translate(text, listOf(source.whisperCode + "-ru"), gameGlossary) { _, part ->
+            Decoded(client.translate(part).await())
+        }
     }
 
     override fun release() = client.close()

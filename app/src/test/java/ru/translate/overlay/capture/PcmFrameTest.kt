@@ -4,6 +4,24 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class PcmFrameTest {
+    @Test fun longSilenceIsBoundedButSpeechAndEndpointAreKept() {
+        val idle = QuietFrames()
+        val silence = ShortArray(512) { if (it % 2 == 0) 1 else -1 }
+        assertEquals(6, (1..2000).count { idle.keep(silence) })
+        for (amplitude in listOf(2, -2, 32767, -32768)) {
+            val signal = ShortArray(512)
+            signal[511] = amplitude.toShort()
+            assertEquals(true, idle.keep(signal))
+            assertEquals(112, (1..2000).count { idle.keep(silence) })
+        }
+    }
+    @Test fun shortPausesAreNeverCompressed() {
+        val idle = QuietFrames()
+        repeat(5) {
+            assertEquals(true, idle.keep(shortArrayOf(3)))
+            repeat(95) { assertEquals(true, idle.keep(ShortArray(512))) }
+        }
+    }
     @Test
     fun frameKeepsItsOwnSamplesAndClock() {
         val pcm = shortArrayOf(-16384, 16384)

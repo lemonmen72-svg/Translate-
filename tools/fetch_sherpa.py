@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Загружает проверенную статическую Android-сборку sherpa-onnx."""
+"""Загружает проверенные модели TinyASR и статическую сборку sherpa-onnx."""
 
 import hashlib
 import http.client
@@ -23,6 +23,9 @@ def digest(path: Path) -> str:
 
 
 def main() -> None:
+    from tinyasr.build import prepare_models
+
+    prepare_models()
     DEST.parent.mkdir(parents=True, exist_ok=True)
     if DEST.is_file() and digest(DEST) == SHA256:
         print("Библиотека уже проверена.")

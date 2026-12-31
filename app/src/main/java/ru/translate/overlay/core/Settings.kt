@@ -146,6 +146,14 @@ class Settings(context: Context) {
         get() = prefs.getBoolean(KEY_THERMAL, true)
         set(value) = prefs.edit().putBoolean(KEY_THERMAL, value).apply()
 
+    var saveLast: Boolean
+        get() = prefs.getBoolean("save_last", true)
+        set(value) = prefs.edit().putBoolean("save_last", value).apply()
+
+    var gameGlossary: Boolean
+        get() = prefs.getBoolean("game_glossary", false)
+        set(value) = prefs.edit().putBoolean("game_glossary", value).apply()
+
     /** Запомненная позиция оверлея. */
     var overlayX: Int
         get() = prefs.getInt(KEY_OVERLAY_X, 0)

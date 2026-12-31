@@ -44,8 +44,11 @@ internal class BeamSearch(
     }
 
     /** Незаконченные гипотезы остаются только при достижении лимита шагов. */
-    fun bestTokens(): List<Int> = (done + live)
-        .maxByOrNull { it.score() }?.tokens.orEmpty().drop(1)
+    private fun best() = (done + live).maxByOrNull { it.score() }
+
+    val truncated: Boolean get() = live.isNotEmpty() && best() in live
+
+    fun bestTokens(): List<Int> = best()?.tokens.orEmpty().drop(1)
         .filter { it != eosId && it != padId }
 
     /**
@@ -59,25 +62,19 @@ internal class BeamSearch(
         vocab: Int,
         k: Int,
     ): List<Pair<Int, Double>> {
+        // Максимум для нормализации выбираем за один проход вместе с лучшими
+        // кандидатами. PAD участвует в нормировке, но не в выдаче.
         var max = Float.NEGATIVE_INFINITY
-        for (i in 0 until vocab) {
-            val value = buffer.get(offset + i)
-            if (value > max) max = value
-        }
-        var sum = 0.0
-        for (i in 0 until vocab) {
-            sum += exp((buffer.get(offset + i) - max).toDouble())
-        }
-        val logSum = ln(sum) + max
-
         // Частичный отбор k лучших: полная сортировка словаря на 60 тысяч токенов
         // на каждом шаге каждого лука обошлась бы дороже самого инференса.
         val bestIds = IntArray(k) { -1 }
         val bestValues = DoubleArray(k) { Double.NEGATIVE_INFINITY }
         for (i in 0 until vocab) {
+            val logit = buffer.get(offset + i)
+            if (logit > max) max = logit
             // PAD не должен вытеснять допустимый токен даже при ширине поиска 1.
             if (i == padId) continue
-            val value = buffer.get(offset + i).toDouble()
+            val value = logit.toDouble()
             if (value <= bestValues[k - 1]) continue
             var pos = k - 1
             while (pos > 0 && bestValues[pos - 1] < value) {
@@ -89,6 +86,13 @@ internal class BeamSearch(
             bestIds[pos] = i
         }
 
+        // Один луч никогда не конкурирует с другой гипотезой, нужен только argmax.
+        if (k == 1) return if (bestIds[0] < 0) emptyList() else listOf(bestIds[0] to 0.0)
+        var sum = 0.0
+        for (i in 0 until vocab) {
+            sum += exp((buffer.get(offset + i) - max).toDouble())
+        }
+        val logSum = ln(sum) + max
         val out = ArrayList<Pair<Int, Double>>(k)
         for (i in 0 until k) {
             if (bestIds[i] < 0) continue

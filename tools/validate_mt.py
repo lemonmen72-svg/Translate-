@@ -38,7 +38,6 @@ CASES = [
 ]
 
 SPACE = "▁"
-UNKNOWN_PENALTY = -20.0
 
 
 def log(*args: object) -> None:
@@ -51,14 +50,18 @@ def log(*args: object) -> None:
 
 class Unigram:
     def __init__(self, pieces: list[tuple[str, float]]) -> None:
-        self.scores = {p: s for p, s in pieces if p}
+        self.scores = {p: s for p, s in pieces if p and p not in ("<unk>", "<s>", "</s>")}
+        self.unknown_penalty = min(self.scores.values(), default=-20.0) - 10.0
         self.max_len = max((len(p) for p in self.scores), default=1)
 
     def normalize(self, text: str) -> str:
-        nfkc = unicodedata.normalize("NFKC", text.strip())
+        nfkc = unicodedata.normalize("NFKC", text)
         if not nfkc:
             return ""
-        collapsed = " ".join(nfkc.split())
+        import re
+        collapsed = re.sub(r"[ \t\n\f\r\u1680\u200b\u200e\u200f\u2028\u2029\ufeff]+", " ", nfkc).strip(" ")
+        if not collapsed:
+            return ""
         return SPACE + collapsed.replace(" ", SPACE)
 
     def encode(self, text: str) -> list[str]:
@@ -82,15 +85,22 @@ class Unigram:
                 if cand > best[i + length]:
                     best[i + length] = cand
                     back[i + length] = length
-            if best[i + 1] == -math.inf:
-                best[i + 1] = best[i] + UNKNOWN_PENALTY
+            if s[i] not in self.scores and best[i + 1] < best[i] + self.unknown_penalty:
+                best[i + 1] = best[i] + self.unknown_penalty
                 back[i + 1] = 1
         out = []
         idx = n
         while idx > 0:
             length = max(back[idx], 1)
-            out.append(s[idx - length:idx])
+            end = idx
             idx -= length
+            if s[idx:end] not in self.scores:
+                while idx > 0:
+                    previous = idx - max(1, back[idx])
+                    if s[previous:idx] in self.scores:
+                        break
+                    idx = previous
+            out.append(s[idx:end])
         out.reverse()
         return out
 
@@ -149,7 +159,10 @@ def beam_search(encoder, decoder, hidden, meta, beams: int) -> list[int]:
 
         candidates = []
         for b in range(batch):
-            row = logits[b, step_len - 1, :]
+            # Поддерживаем и полный декодер, и выход только для последней позиции.
+            if logits.shape[1] not in (1, step_len):
+                raise ValueError(f"Неподдерживаемая форма выхода {logits.shape}")
+            row = logits[b, -1, :]
             for token_id, lp in log_softmax_topk(row, beams, meta["pad_token_id"]):
                 candidates.append((b, token_id, live[b][1] + lp))
 
