@@ -1,0 +1,167 @@
+{
+  "apk": "Translator-0.6.3-build13.apk",
+  "sha256": "e68a87ce2b1a2dc42c59d3b14352c48824fba428c7d73f42223aee8940906378",
+  "total": 125753457,
+  "blobs": [
+    {
+      "size": 3145728,
+      "sha": "7c0464a9e4e17c9b1edd29cb7ab7eab05ef765bd"
+    },
+    {
+      "size": 3145728,
+      "sha": "785ea8e94ca2b8ca675dafb198dbc4b5b512b1bc"
+    },
+    {
+      "size": 3145728,
+      "sha": "b31030ddda712eef15bcfc1a15b0d3847199a6e2"
+    },
+    {
+      "size": 3145728,
+      "sha": "9acb2d51d342b88ab4cbfc6f805983c31e473c35"
+    },
+    {
+      "size": 3145728,
+      "sha": "f1b1e667f57d28e5d6f0f69a5f821966ebebe6ac"
+    },
+    {
+      "size": 3145728,
+      "sha": "380ad4ad737978624a39e575d79cd1116080ad3b"
+    },
+    {
+      "size": 3145728,
+      "sha": "c04ed151ea417a226c46e14ded74b54ab2b10089"
+    },
+    {
+      "size": 3145728,
+      "sha": "1dd5be7282bf4bdb8984660363e06bb63d19aee8"
+    },
+    {
+      "size": 3145728,
+      "sha": "65363baac52111bb81882b01d12122d6715c491c"
+    },
+    {
+      "size": 3145728,
+      "sha": "3c43f1c08d4778756a6dcda1a8c9d1b8443ee8bf"
+    },
+    {
+      "size": 3145728,
+      "sha": "67849a2d8a96e1f4f023243aee64338081945196"
+    },
+    {
+      "size": 3145728,
+      "sha": "82a7948bb2fa55fa981311889d9fc34a7c7f47ca"
+    },
+    {
+      "size": 3145728,
+      "sha": "b2f770252bc17e253249f384e896e4e5b8dc0602"
+    },
+    {
+      "size": 3145728,
+      "sha": "b75889a8b4cbaf0e9a5bf47e5fb7f89934dae31c"
+    },
+    {
+      "size": 3145728,
+      "sha": "5b36ddeb0aeba6dc4956d4e6ea49d15064c1a783"
+    },
+    {
+      "size": 3145728,
+      "sha": "d793250018ed2e5b7f93be31ca2bf044201540d2"
+    },
+    {
+      "size": 3145728,
+      "sha": "04ff7227c1fd8e8553ca3dc7d6832eeccb6d32db"
+    },
+    {
+      "size": 3145728,
+      "sha": "3ccbd2978cdf196643b32a5bca45e4dab01badb4"
+    },
+    {
+      "size": 3145728,
+      "sha": "e82605d732b684185ae98648ccc943cc84f96738"
+    },
+    {
+      "size": 3145728,
+      "sha": "454f0356d9616b75e2abc1e9af49711cce653381"
+    },
+    {
+      "size": 3145728,
+      "sha": "4970fb1340cba8fadf5c1720813b8354f39c14f6"
+    },
+    {
+      "size": 3145728,
+      "sha": "c4c775c9b1e32733a441dff37fbee0c51375c7f1"
+    },
+    {
+      "size": 3145728,
+      "sha": "d3d7cf878487922e6c2d8dee5f69841d37497d92"
+    },
+    {
+      "size": 3145728,
+      "sha": "ac72c206660b669159f954f1ce0e121e95e60b07"
+    },
+    {
+      "size": 3145728,
+      "sha": "5b826b8d945801d6f384da91d961a350beb3eeea"
+    },
+    {
+      "size": 3145728,
+      "sha": "f5c1979bb11138ec412ee45dce1879813b3b41e9"
+    },
+    {
+      "size": 3145728,
+      "sha": "91e9d6f7b64a7f4901e904ef1aab8f629f5c7f45"
+    },
+    {
+      "size": 3145728,
+      "sha": "e8fcc3f58f3199cd6da3949bc3635a7eeaa23781"
+    },
+    {
+      "size": 3145728,
+      "sha": "77ef8a52e4fce2cbf53b00005af41f5a7cde5301"
+    },
+    {
+      "size": 3145728,
+      "sha": "d8ec3cd49ef05066a886372145f86a7952e4f497"
+    },
+    {
+      "size": 3145728,
+      "sha": "9c877fbd9b8e81da3544dc8217344d6ba58a8384"
+    },
+    {
+      "size": 3145728,
+      "sha": "7d29bd4bcf6aed4cadf37bf4776b74c3418a9f21"
+    },
+    {
+      "size": 3145728,
+      "sha": "8c6e56be30cecac941e9ec40bde3ea1c6a332740"
+    },
+    {
+      "size": 3145728,
+      "sha": "851fa22483f4fc3788854e565b4bc8a0609ad442"
+    },
+    {
+      "size": 3145728,
+      "sha": "12ddb758b62f8cfdcbe3acaa0de248e15746bfb3"
+    },
+    {
+      "size": 3145728,
+      "sha": "9a1c59a5159c1e240295bc09c0165bca6c8f9eb1"
+    },
+    {
+      "size": 3145728,
+      "sha": "293cfd3d4bad0008a12d347858b45cabea203151"
+    },
+    {
+      "size": 3145728,
+      "sha": "83ced187b8a2ce74d91b0ab3a5007744fad2939c"
+    },
+    {
+      "size": 3145728,
+      "sha": "0e1b5f42b5bb37fb2198187163893cb95fa6cac0"
+    },
+    {
+      "size": 3070065,
+      "sha": "2b13a18083422caab335adf151ff27b5bd492d85"
+    }
+  ]
+}
