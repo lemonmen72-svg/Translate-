@@ -73,10 +73,9 @@ def download_asset(asset, folder, size, expected):
 def part(info):
     sha = info["sha"]
     require(re.fullmatch(r"[a-f0-9]{40}", sha), "Некорректный объект Git")
-    data = gh("api", "-H", "Accept: application/vnd.github.raw+json",
-              f"repos/{REPO}/git/blobs/{sha}")
-    if len(data) != info["size"] and data.startswith(b"{"):
-        data = base64.b64decode(json.loads(data)["content"])
+    obj = api("git/blobs/" + sha)
+    require(obj["encoding"] == "base64" and obj["sha"] == sha, sha)
+    data = base64.b64decode(obj["content"])
     require(len(data) == info["size"], sha)
     require(hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest() == sha, sha)
     return data
